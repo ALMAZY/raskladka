@@ -667,7 +667,8 @@ fn open_settings() {
         SETTINGS.set(hwnd);
         let big = make_icon(GetSystemMetrics(SM_CXICON).max(32), Some(Lang::Ru), IconState::Active);
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as LPARAM);
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, ICON.get() as LPARAM);
+        let small = make_icon(GetSystemMetrics(SM_CXSMICON).max(16), Some(Lang::Ru), IconState::Active);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as LPARAM);
         build_settings(hwnd);
         refresh_settings();
         ShowWindow(hwnd, SW_SHOWNORMAL);
