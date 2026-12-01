@@ -261,20 +261,33 @@ if CommandLine.arguments.contains("--selftest") {
     exit(SelfTest.run())
 }
 
-// Developer aid: ./Raskladka --snapshot <dir> saves each settings tab as PNG.
+// Developer aid: ./Raskladka --snapshot <dir> saves each settings tab as PNG (demo data).
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
     let dir = CommandLine.arguments[i + 1]
     _ = NSApplication.shared
-    let store = Store(), layouts = Layouts()
-    for tab in 0..<4 {
-        let view = SettingsView(store: store, layouts: layouts, status: "Доступ: выдан.\nРаскладки: ABC ↔ Russian.", tab: tab)
+    // Separate demo settings, so the pictures never show the user's own words.
+    let demo = UserDefaults(suiteName: "local.raskladka.snapshot")!
+    demo.removePersistentDomain(forName: "local.raskladka.snapshot")
+    let store = Store(defaults: demo), layouts = Layouts()
+    store.learnNever("en:lf"); store.learnAlways("en:pf"); store.learnNever("yo:все")
+    // Each tab is drawn on its own: the system tab bar does not render off-screen.
+    let status = "Доступ: выдан.\nРаскладки: ABC ↔ Russian."
+    let tabs: [(String, AnyView)] = [
+        ("general", AnyView(GeneralTab(store: store, status: status))),
+        ("sounds", AnyView(SoundsTab(store: store))),
+        ("apps", AnyView(AppsTab(store: store))),
+        ("words", AnyView(WordsTab(store: store, layouts: layouts))),
+    ]
+    for (name, content) in tabs {
+        let view = content.padding(16).frame(width: 580, height: 460)
         let w = NSWindow(contentViewController: NSHostingController(rootView: view))
+        w.title = "Raskladka"
         w.setFrameOrigin(NSPoint(x: -5000, y: -5000))
         w.orderFront(nil)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
-        guard let v = w.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        guard let v = w.contentView?.superview ?? w.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
         v.cacheDisplay(in: v.bounds, to: rep)
-        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/tab\(tab).png"))
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/settings-\(name).png"))
         w.close()
     }
     exit(0)
