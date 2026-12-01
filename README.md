@@ -4,11 +4,11 @@
 
 | Набрали | После пробела |
 |---|---|
-| ![ghbdtn](docs/typed.jpg) | ![привет](docs/switched.jpg) |
+| ![ghbdtn](docs/typed.png) | ![привет](docs/switched.png) |
 
 Ещё ставит ё там, где она обязательна (`еще` → `ещё`):
 
-![ещё](docs/yo.jpg)
+<img src="docs/yo.png" width="330" alt="ещё">
 
 ## Возможности
 
