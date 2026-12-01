@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[workspace]
+resolver = "2"
+members = ["core", "windows", "linux"]
+# Plain `cargo test` / `cargo build` here touch the core only; build a front-end with -p.
+default-members = ["core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/ALMAZY/raskladka"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# The spell checker parses ~150k Russian stems at start-up; keep tests fast.
+[profile.dev.package.spellbook]
+opt-level = 3

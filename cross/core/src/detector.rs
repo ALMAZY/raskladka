@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Decides whether a finished word was typed in the wrong layout, or has a typo.
+
+use crate::layout::{Lang, Layouts, Stroke};
+use crate::settings::Settings;
+
+/// Spell checking for the two languages.
+pub trait Speller: Send + Sync {
+    /// True if `word` is spelled correctly in `lang` (as written, case matters).
+    fn check(&self, word: &str, lang: Lang) -> bool;
+    /// Corrections for a misspelled word, best first.
+    fn suggest(&self, word: &str, lang: Lang) -> Vec<String>;
+}
+
+/// Hunspell en_US + ru_RU dictionaries, compiled into the binary.
+pub struct Hunspell {
+    en: spellbook::Dictionary,
+    ru: spellbook::Dictionary,
+}
+
+const EN_AFF: &str = include_str!("../../vendor/hunspell/en_US/en_US.aff");
+const EN_DIC: &str = include_str!("../../vendor/hunspell/en_US/en_US.dic");
+const RU_AFF: &str = include_str!("../../vendor/hunspell/ru_RU/ru_RU.aff");
+const RU_DIC: &str = include_str!("../../vendor/hunspell/ru_RU/ru_RU.dic");
+
+impl Hunspell {
+    /// Parses the bundled dictionaries (a fraction of a second; do it off the input thread).
+    pub fn bundled() -> Self {
+        let (en, ru) = std::thread::scope(|s| {
+            let en = s.spawn(|| spellbook::Dictionary::new(EN_AFF, EN_DIC).expect("en_US dictionary"));
+            let ru = s.spawn(|| spellbook::Dictionary::new(RU_AFF, RU_DIC).expect("ru_RU dictionary"));
+            (en.join().unwrap(), ru.join().unwrap())
+        });
+        Hunspell { en, ru }
+    }
+    fn dict(&self, lang: Lang) -> &spellbook::Dictionary {
+        match lang {
+            Lang::En => &self.en,
+            Lang::Ru => &self.ru,
+        }
+    }
+}
+
+impl Speller for Hunspell {
+    fn check(&self, word: &str, lang: Lang) -> bool {
+        self.dict(lang).check(word)
+    }
+    fn suggest(&self, word: &str, lang: Lang) -> Vec<String> {
+        let mut out = Vec::new();
+        self.dict(lang).suggest(word, &mut out);
+        out
+    }
+}
+
+/// Splits "«слово»," into ("«", "слово", "»,").
+pub fn split_core(s: &str) -> (&str, &str, &str) {
+    let first = s.char_indices().find(|(_, c)| c.is_alphabetic()).map(|(i, _)| i);
+    let last = s.char_indices().rev().find(|(_, c)| c.is_alphabetic()).map(|(i, c)| i + c.len_utf8());
+    match (first, last) {
+        (Some(f), Some(l)) => (&s[..f], &s[f..l], &s[l..]),
+        _ => (s, "", ""),
+    }
+}
+
+/// Learned-word key: "en:ghbdtn", "ru:руддщ".
+pub fn word_key(lang: Lang, typed: &str) -> String {
+    format!("{}:{}", lang.code(), typed.to_lowercase())
+}
+
+/// Rare words and abbreviations the Hunspell dictionaries accept that collide with
+/// very common words of the other language ("еру" = "the", "ша" = "if", "pf" = "за").
+/// They are never treated as words, so the common reading wins.
+const NOT_WORDS: &[&str] = &["еру", "шт", "иге", "ша", "pf", "ult", "ye"];
+
+/// True if `s` (punctuation trimmed from both ends) is a real word in `lang`.
+/// Checked in lower case, because spell checkers accept short capitalised strings
+/// ("Еру", "Yt") as possible names. `allow_names` also accepts a capitalised form
+/// of 5+ letters ("Латвия").
+pub fn is_word(sp: &dyn Speller, s: &str, lang: Lang, allow_names: bool) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let Some(start) = chars.iter().position(|c| c.is_alphabetic()) else { return false };
+    let end = chars.iter().rposition(|c| c.is_alphabetic()).unwrap() + 1;
+    let core = &chars[start..end];
+    if core.len() < 2 {
+        return false;
+    }
+    for &c in core {
+        if c.is_alphabetic() {
+            if !lang.in_script(c) {
+                return false;
+            }
+        } else if !"'’-".contains(c) {
+            return false;
+        }
+    }
+    let word: String = core.iter().collect();
+    let lower = word.to_lowercase();
+    if NOT_WORDS.contains(&lower.as_str()) {
+        return false;
+    }
+    if sp.check(&lower, lang) {
+        return true;
+    }
+    allow_names && word != lower && core.len() >= 5 && sp.check(&word, lang)
+}
+
+/// Returns the replacement text if the word should be converted, None to leave it alone.
+pub fn decide(sp: &dyn Speller, settings: &Settings, layouts: &Layouts, strokes: &[Stroke], from: Lang) -> Option<String> {
+    let (src, dst) = (layouts.get(from), layouts.get(from.other()));
+    let typed = src.text(strokes);
+    let key = word_key(from, &typed);
+    if settings.never.contains(&key) {
+        return None;
+    }
+    if settings.always.contains(&key) {
+        return Some(dst.text(strokes));
+    }
+    if strokes.len() < 2 || typed.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if is_word(sp, &typed, from, false) {
+        return None;
+    }
+    // Try the whole word, then peel trailing keys that are punctuation in the
+    // current layout ("ghbdtn," -> "привет,").
+    let mut cut = strokes.len();
+    while cut >= 2 {
+        let alt = dst.text(&strokes[..cut]);
+        if is_word(sp, &alt, from.other(), true) {
+            return Some(alt + &src.text(&strokes[cut..]));
+        }
+        let last = src.char(strokes[cut - 1]);
+        if last.chars().all(char::is_alphabetic) {
+            break;
+        }
+        cut -= 1;
+    }
+    None
+}
+
+/// Optimal string alignment distance (Levenshtein + adjacent transposition).
+fn osa_distance(a: &[char], b: &[char]) -> usize {
+    let (n, m) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, v) in d[0].iter_mut().enumerate() {
+        *v = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[n][m]
+}
+
+/// Copies the letter case of `model` onto `word` (Title, UPPER or as is).
+fn match_case(model: &str, word: &str) -> String {
+    let upper = model.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
+    if upper && model.chars().filter(|c| c.is_alphabetic()).count() > 1 {
+        return word.to_uppercase();
+    }
+    if model.chars().next().is_some_and(char::is_uppercase) {
+        let mut c = word.chars();
+        return match c.next() {
+            Some(f) => f.to_uppercase().chain(c).collect(),
+            None => String::new(),
+        };
+    }
+    word.to_string()
+}
+
+/// Typo fix ("превет" -> "привет"), None if there is no obvious one.
+/// Only a single edit (one wrong, missing, extra or swapped letter) counts as obvious.
+pub fn typo_fix(sp: &dyn Speller, settings: &Settings, text: &str, lang: Lang) -> Option<String> {
+    let (pre, core, post) = split_core(text);
+    let n = core.chars().count();
+    if !(4..=30).contains(&n)
+        || !core.chars().all(|c| lang.in_script(c))
+        || settings.never.contains(&format!("fix:{}", core.to_lowercase()))
+        || is_word(sp, core, lang, true)
+    {
+        return None;
+    }
+    let lower: Vec<char> = core.to_lowercase().chars().collect();
+    // Single-edit suggestions only. Prefer a wrong or swapped letter over a missing or
+    // extra one, and the same first letter (people rarely mistype the first letter).
+    let mut cands: Vec<Vec<char>> = sp
+        .suggest(&core.to_lowercase(), lang)
+        .into_iter()
+        .filter(|s| s.chars().all(|c| lang.in_script(c)))
+        .map(|s| s.to_lowercase().chars().collect::<Vec<char>>())
+        .filter(|c| *c != lower && osa_distance(&lower, c) == 1)
+        .collect();
+    cands.sort_by_key(|c| (c.first() != lower.first(), c.len() != lower.len()));
+    let best: String = cands.first()?.iter().collect();
+    let fixed = match_case(core, &best);
+    Some(format!("{pre}{fixed}{post}"))
+}
+
+/// Converts selected text to the other layout. The direction follows the script
+/// that dominates the text. Returns the new text and the target layout.
+pub fn convert_text(s: &str, layouts: &Layouts) -> Option<(String, Lang)> {
+    let (mut cyr, mut lat) = (0, 0);
+    for c in s.chars() {
+        if Lang::Ru.in_script(c) {
+            cyr += 1;
+        } else if Lang::En.in_script(c) {
+            lat += 1;
+        }
+    }
+    if cyr + lat == 0 {
+        return None;
+    }
+    let (src, dst) = if cyr > lat { (Lang::Ru, Lang::En) } else { (Lang::En, Lang::Ru) };
+    let (sl, dl) = (layouts.get(src), layouts.get(dst));
+    let out = s
+        .chars()
+        .map(|c| match sl.stroke_for(c) {
+            Some(st) if !c.is_whitespace() => dl.char(st),
+            _ => c.to_string(),
+        })
+        .collect();
+    Some((out, dst))
+}

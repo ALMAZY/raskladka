@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "raskladka-core"
+description = "Platform-free logic of Raskladka: layouts, word detection, ё, learning, engine state machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+spellbook = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
