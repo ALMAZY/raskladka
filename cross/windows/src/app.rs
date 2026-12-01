@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Start-up and state shared by the three threads:
+//! the hook thread (keyboard/mouse hooks), the worker (synthetic input, clipboard)
+//! and the UI thread (tray icon, settings window).
+
+use crate::sys::{self, Hkls};
+use crate::worker::Job;
+use raskladka_core::{AppMode, Ctx, Engine, Hunspell, Lang, SelectionHotkey, Settings, Speller, Yo};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Programs where Raskladka is off by default: terminals and code editors.
+pub const DEFAULT_OFF: &[&str] = &[
+    "windowsterminal.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "mintty.exe",
+    "wezterm-gui.exe", "alacritty.exe", "putty.exe", "code.exe", "cursor.exe", "devenv.exe",
+    "idea64.exe", "pycharm64.exe", "clion64.exe", "rider64.exe", "webstorm64.exe", "goland64.exe",
+];
+
+/// The program in front, as last seen.
+#[derive(Default)]
+pub struct Front {
+    pub hwnd: isize,
+    pub app: Option<String>,
+    /// Runs as administrator while we do not: our input would be dropped.
+    pub blocked: bool,
+}
+
+pub struct Shared {
+    pub engine: Mutex<Engine>,
+    pub hkls: Mutex<Hkls>,
+    pub front: Mutex<Front>,
+    /// Layout we just asked for; the program may take a moment to switch.
+    pub pending_switch: Mutex<Option<(Lang, Instant)>>,
+    pub jobs: Sender<Job>,
+    pub start: Instant,
+    pub config: PathBuf,
+    pub hook_ok: AtomicBool,
+    pub ui_hwnd: AtomicIsize,
+    pub debug: AtomicBool,
+}
+
+static SHARED: OnceLock<Shared> = OnceLock::new();
+
+pub fn shared() -> &'static Shared {
+    SHARED.get().expect("shared state")
+}
+
+pub fn defaults() -> Settings {
+    Settings::with_defaults(DEFAULT_OFF, SelectionHotkey::CtrlShift, "", "")
+}
+
+impl Shared {
+    pub fn engine(&self) -> MutexGuard<'_, Engine> {
+        self.engine.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    /// Current layout, trusting our own recent switch request for a moment.
+    pub fn current_lang(&self) -> Option<Lang> {
+        let hkls = *self.hkls.lock().unwrap();
+        let actual = hkls.lang_of(sys::current_hkl());
+        let mut p = self.pending_switch.lock().unwrap();
+        match *p {
+            Some((l, t)) if t.elapsed() < Duration::from_millis(400) => {
+                if actual == Some(l) {
+                    *p = None;
+                }
+                Some(l)
+            }
+            _ => {
+                *p = None;
+                actual
+            }
+        }
+    }
+
+    /// Refreshes the foreground program; on a change, forgets the word state.
+    pub fn update_front(&self, engine: &mut Engine) -> (Option<String>, bool) {
+        let (hwnd, _, pid) = sys::foreground();
+        let mut f = self.front.lock().unwrap();
+        if f.hwnd != hwnd {
+            f.hwnd = hwnd;
+            f.app = sys::exe_name(pid);
+            // Our own settings window counts as "off", like a blocked program.
+            f.blocked = pid == std::process::id() || sys::input_blocked(pid);
+            engine.reset();
+        }
+        (f.app.clone(), f.blocked)
+    }
+
+    /// Context for an engine call. Takes the engine so the caller holds one lock.
+    pub fn ctx(&self, engine: &mut Engine) -> Ctx {
+        let (app, blocked) = self.update_front(engine);
+        let mode = if blocked { AppMode::Off } else { engine.settings.mode(app.as_deref()) };
+        Ctx::new(self.current_lang(), mode, self.now())
+    }
+
+    pub fn switch_to(&self, l: Lang) {
+        let hkl = self.hkls.lock().unwrap().get(l);
+        sys::switch_layout(hkl);
+        *self.pending_switch.lock().unwrap() = Some((l, Instant::now()));
+    }
+
+    /// Saves settings now.
+    pub fn save(&self) {
+        let s = {
+            let mut e = self.engine();
+            e.dirty = false;
+            self.debug.store(e.settings.debug, Ordering::Relaxed);
+            e.settings.clone()
+        };
+        if let Err(err) = s.save(&self.config) {
+            log(&format!("save settings: {err}"));
+        }
+    }
+
+    /// Re-reads the installed layouts (the user may add or remove one).
+    pub fn reload_layouts(&self) {
+        let (layouts, hkls) = sys::read_layouts();
+        *self.hkls.lock().unwrap() = hkls;
+        let mut e = self.engine();
+        e.layouts = layouts;
+        e.reset();
+    }
+}
+
+/// Writes to %APPDATA%\Raskladka\raskladka.log when "debug" is on in config.json.
+/// Logs key codes only, never text.
+pub fn log(msg: &str) {
+    let Some(s) = SHARED.get() else { return };
+    if !s.debug.load(Ordering::Relaxed) {
+        return;
+    }
+    use std::io::Write;
+    let path = s.config.with_file_name("raskladka.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{:.3} {msg}", s.now());
+    }
+}
+
+pub fn run() {
+    // One instance only.
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = sys::wide("Local\\RaskladkaSingleInstance");
+    unsafe {
+        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+    }
+
+    let config = sys::config_dir().join("config.json");
+    let first_run = !config.exists();
+    let settings = Settings::load(&config, defaults());
+    let debug = settings.debug;
+    let (layouts, hkls) = sys::read_layouts();
+    let yo = Arc::new(Yo::bundled());
+    let engine = Engine::new(layouts, None, yo, settings);
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    let _ = SHARED.set(Shared {
+        engine: Mutex::new(engine),
+        hkls: Mutex::new(hkls),
+        front: Mutex::new(Front::default()),
+        pending_switch: Mutex::new(None),
+        jobs: tx,
+        start: Instant::now(),
+        config,
+        hook_ok: AtomicBool::new(false),
+        ui_hwnd: AtomicIsize::new(0),
+        debug: AtomicBool::new(debug),
+    });
+    if first_run {
+        shared().save();
+    }
+
+    // Dictionaries take a moment; automatic changes start once they are ready.
+    std::thread::spawn(|| {
+        let sp: Arc<dyn Speller> = Arc::new(Hunspell::bundled());
+        shared().engine().speller = Some(sp);
+        log("dictionaries loaded");
+    });
+    crate::worker::spawn(rx);
+    crate::hook::spawn();
+    crate::ui::run(first_run);
+    shared().save();
+}
