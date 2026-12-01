@@ -158,17 +158,20 @@ struct Loop {
 }
 
 impl Loop {
-    fn switch(&mut self, l: Lang) {
+    /// Makes `l` the active layout; false if GNOME did not switch.
+    fn switch(&mut self, l: Lang) -> bool {
         let s = shared();
         if s.gnome.current_lang() == Some(l) {
-            return;
+            return true;
         }
-        if s.gnome.activate(l) {
+        let ok = s.gnome.activate(l);
+        if ok {
             // The Shell applies the new keymap asynchronously; give it a moment
             // before typing keys that must come out in the new layout.
             std::thread::sleep(self.switch_delay);
         }
         crate::tray::refresh();
+        ok
     }
 
     /// Releases held modifiers on the virtual keyboard while typing, so a held
@@ -223,10 +226,18 @@ impl Loop {
             match a {
                 Action::Replace { delete, text, text_layout, resend, switch_to } => {
                     let Some(layouts) = s.engine().layouts.clone() else { return };
+                    // Key codes type in the active layout: switch first. If that fails,
+                    // leave the word as it is and give back the swallowed key.
+                    if !self.switch(text_layout) {
+                        log("layout switch failed: change skipped");
+                        if let Some(k) = resend {
+                            self.out.tap(k.key);
+                        }
+                        s.engine().reset();
+                        return;
+                    }
                     let lifted = self.lift_modifiers();
                     self.out.taps(keys::BACKSPACE, delete);
-                    // Key codes type in the active layout: switch first.
-                    self.switch(text_layout);
                     self.out.type_text(layouts.get(text_layout), &text, self.caps);
                     self.restore_modifiers(lifted);
                     if let Some(k) = resend {
@@ -236,7 +247,9 @@ impl Loop {
                         self.switch(l);
                     }
                 }
-                Action::Switch(l) => self.switch(l),
+                Action::Switch(l) => {
+                    self.switch(l);
+                }
                 Action::ConvertSelection => self.convert_selection(),
                 Action::Sound(kind) => {
                     let name = {
