@@ -1,0 +1,7 @@
+{
+  "uuid": "raskladka@raskladka.github.io",
+  "name": "Raskladka helper",
+  "description": "Lets the Raskladka layout switcher switch the input source, see the focused program and use the clipboard (D-Bus org.raskladka.Shell). GPL-3.0-or-later.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "url": "https://github.com/ALMAZY/raskladka"
+}

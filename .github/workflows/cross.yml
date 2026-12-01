@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Windows and Linux builds of the Rust port (cross/): core tests on both systems,
+# release binaries as artifacts. Keyboard hooks need a real desktop and are not tested here.
+name: cross
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            package: raskladka-windows
+          - os: ubuntu-latest
+            package: raskladka-linux
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: cross
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cross
+
+      - name: Core tests (same cases as the macOS self-test)
+        run: cargo test -p raskladka-core -- --nocapture
+
+      - name: Release build
+        run: cargo build --release -p ${{ matrix.package }}
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p ../dist
+          cp target/release/raskladka.exe ../dist/raskladka.exe
+          cp ../LICENSE ../dist/LICENSE.txt
+          cp ../README.md ../dist/README.md
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p ../dist/raskladka-linux
+          cp target/release/raskladka ../dist/raskladka-linux/
+          cp -r linux/gnome-extension linux/install.sh linux/setup-permissions.sh linux/70-raskladka-uinput.rules ../dist/raskladka-linux/
+          cp ../LICENSE ../README.md ../dist/raskladka-linux/
+          tar -C ../dist -czf ../dist/raskladka-linux-x86_64.tar.gz raskladka-linux
+          rm -r ../dist/raskladka-linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.package }}-x86_64
+          path: dist/
+          if-no-files-found: error

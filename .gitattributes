@@ -1,0 +1,5 @@
+# Dictionaries are compiled into the binaries byte for byte: never convert line endings.
+cross/vendor/** -text
+vendor/eyo/** -text
+*.sh text eol=lf
+*.rules text eol=lf

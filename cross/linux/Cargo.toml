@@ -1,4 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 [package]
-name="raskladka-linux"
-version="0.1.0"
-edition="2021"
+name = "raskladka-linux"
+description = "Raskladka for Linux (GNOME on Wayland): evdev + uinput, GNOME Shell extension, tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "raskladka"
+path = "src/main.rs"
+
+[dependencies]
+raskladka-core = { path = "../core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.12"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }

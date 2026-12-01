@@ -2,6 +2,8 @@
 [workspace]
 resolver = "2"
 members = ["core", "windows", "linux"]
+# Plain `cargo test` / `cargo build` here touch the core only; build a front-end with -p.
+default-members = ["core"]
 
 [workspace.package]
 version = "0.1.0"
