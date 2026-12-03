@@ -47,33 +47,100 @@ impl Stroke {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
-pub enum Lang {
-    #[serde(rename = "en")]
-    En,
-    #[serde(rename = "ru")]
-    Ru,
+/// A language, by its ISO 639 code ("en", "ru", "de"). English and Russian have built-in
+/// dictionaries; any other language takes part when the system has a spell checker for it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Lang([u8; 3]);
+
+/// Writing systems, for telling which letters belong to a language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Script {
+    Latin,
+    Cyrillic,
+    Greek,
+    Armenian,
+    Georgian,
+    Hebrew,
+    Arabic,
 }
 
+#[allow(non_upper_case_globals)]
 impl Lang {
-    pub fn code(self) -> &'static str {
-        match self {
-            Lang::En => "en",
-            Lang::Ru => "ru",
+    pub const En: Lang = Lang(*b"en\0");
+    pub const Ru: Lang = Lang(*b"ru\0");
+
+    /// From a code of two or three ASCII letters ("de", "kk"), any case; None otherwise.
+    pub fn new(code: &str) -> Option<Lang> {
+        let b = code.as_bytes();
+        if !(2..=3).contains(&b.len()) || !b.iter().all(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        let mut c = [0u8; 3];
+        for (i, x) in b.iter().enumerate() {
+            c[i] = x.to_ascii_lowercase();
+        }
+        Some(Lang(c))
+    }
+
+    pub fn code(&self) -> &str {
+        let n = if self.0[2] == 0 { 2 } else { 3 };
+        std::str::from_utf8(&self.0[..n]).unwrap_or("??")
+    }
+
+    fn script(self) -> Script {
+        match self.code() {
+            "ru" | "uk" | "be" | "bg" | "sr" | "mk" | "kk" | "ky" | "tg" | "mn" | "tt" | "ba" | "cv" | "ce" | "os" => {
+                Script::Cyrillic
+            }
+            "el" => Script::Greek,
+            "hy" => Script::Armenian,
+            "ka" => Script::Georgian,
+            "he" | "yi" => Script::Hebrew,
+            "ar" | "fa" | "ur" | "ps" | "ug" | "sd" => Script::Arabic,
+            _ => Script::Latin,
         }
     }
-    pub fn other(self) -> Lang {
-        match self {
-            Lang::En => Lang::Ru,
-            Lang::Ru => Lang::En,
-        }
-    }
+
     /// True if `c` is a letter of this language's alphabet.
     pub fn in_script(self, c: char) -> bool {
-        match self {
-            Lang::Ru => ('\u{0400}'..='\u{04FF}').contains(&c),
-            Lang::En => c.is_ascii_alphabetic(),
+        if self == Lang::En {
+            return c.is_ascii_alphabetic();
         }
+        c.is_alphabetic()
+            && match self.script() {
+                Script::Latin => c.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&c),
+                Script::Cyrillic => ('\u{0400}'..='\u{052F}').contains(&c),
+                Script::Greek => ('\u{0370}'..='\u{03FF}').contains(&c) || ('\u{1F00}'..='\u{1FFF}').contains(&c),
+                Script::Armenian => ('\u{0530}'..='\u{058F}').contains(&c),
+                Script::Georgian => ('\u{10A0}'..='\u{10FF}').contains(&c) || ('\u{1C90}'..='\u{1CBF}').contains(&c),
+                Script::Hebrew => ('\u{0590}'..='\u{05FF}').contains(&c),
+                Script::Arabic => ('\u{0600}'..='\u{06FF}').contains(&c),
+            }
+    }
+}
+
+impl std::fmt::Debug for Lang {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::fmt::Display for Lang {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl Serialize for Lang {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.code())
+    }
+}
+
+impl<'de> Deserialize<'de> for Lang {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Lang::new(&s).ok_or_else(|| serde::de::Error::custom(format!("bad language code {s:?}")))
     }
 }
 
@@ -206,21 +273,50 @@ impl Layout {
     }
 }
 
-/// The English and the Russian layout the user has enabled.
+/// The layouts the user has enabled, one per language, in the user's order.
 #[derive(Clone, Debug)]
 pub struct Layouts {
-    pub en: Layout,
-    pub ru: Layout,
+    list: Vec<Layout>,
 }
 
 impl Layouts {
-    pub fn builtin() -> Self {
-        Layouts { en: Layout::us(), ru: Layout::ru() }
-    }
-    pub fn get(&self, l: Lang) -> &Layout {
-        match l {
-            Lang::En => &self.en,
-            Lang::Ru => &self.ru,
+    /// Keeps the first layout of each language; None if fewer than two languages remain.
+    pub fn new(layouts: impl IntoIterator<Item = Layout>) -> Option<Self> {
+        let mut list: Vec<Layout> = Vec::new();
+        for l in layouts {
+            if !list.iter().any(|x| x.lang == l.lang) {
+                list.push(l);
+            }
         }
+        (list.len() >= 2).then_some(Layouts { list })
+    }
+
+    /// Built-in US English and Russian.
+    pub fn builtin() -> Self {
+        Layouts { list: vec![Layout::us(), Layout::ru()] }
+    }
+
+    /// The layout of `l`. Panics if there is none: callers pass languages taken from this set.
+    pub fn get(&self, l: Lang) -> &Layout {
+        self.find(l).unwrap_or_else(|| panic!("no layout for {l}"))
+    }
+
+    pub fn find(&self, l: Lang) -> Option<&Layout> {
+        self.list.iter().find(|x| x.lang == l)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Layout> {
+        self.list.iter()
+    }
+
+    pub fn langs(&self) -> impl Iterator<Item = Lang> + '_ {
+        self.list.iter().map(|l| l.lang)
+    }
+
+    /// The other languages in the user's order, starting after `from`.
+    pub fn others(&self, from: Lang) -> Vec<Lang> {
+        let n = self.list.len();
+        let start = self.list.iter().position(|l| l.lang == from).map_or(0, |i| i + 1);
+        (0..n).map(|k| self.list[(start + k) % n].lang).filter(|l| *l != from).collect()
     }
 }

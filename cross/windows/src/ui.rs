@@ -196,7 +196,7 @@ fn show_menu(hwnd: HWND) {
             append(m, MF_SEPARATOR, 0, "");
         }
         if !ready {
-            append(m, MF_GRAYED, 0, "Добавьте раскладки English и Russian");
+            append(m, MF_GRAYED, 0, "Добавьте вторую раскладку");
             append(m, MF_SEPARATOR, 0, "");
         }
         append(m, MF_STRING | check(enabled), CMD_ENABLED, "Автопереключение");
@@ -409,8 +409,20 @@ fn status_text() -> String {
         "Перехват клавиатуры НЕ запустился. Перезапустите Raskladka.".to_string()
     }];
     match &e.layouts {
-        Some(l) => lines.push(format!("Раскладки: English ({}) ↔ Russian ({}). Словарь ё: {} форм.", l.en.id, l.ru.id, e.yo.len())),
-        None => lines.push("Раскладки: добавьте English и Russian в Параметры → Время и язык → Язык.".into()),
+        Some(l) => {
+            let many = l.iter().count() > 2;
+            let names: Vec<String> = l
+                .iter()
+                .map(|x| if many { x.lang.code().to_uppercase() } else { format!("{} ({})", x.lang.code().to_uppercase(), x.id) })
+                .collect();
+            let no_dict: Vec<String> = match &e.speller {
+                Some(sp) => l.langs().filter(|x| !sp.has(*x)).map(|x| x.code().to_uppercase()).collect(),
+                None => Vec::new(),
+            };
+            let no_dict = if no_dict.is_empty() { String::new() } else { format!(" Без словаря: {}.", no_dict.join(", ")) };
+            lines.push(format!("Раскладки: {}.{no_dict} Словарь ё: {} форм.", names.join(", "), e.yo.len()));
+        }
+        None => lines.push("Раскладки: нужны хотя бы две, добавьте в Параметры → Время и язык → Язык.".into()),
     }
     if e.speller.is_none() {
         lines.push("Словари загружаются…".into());

@@ -7,6 +7,8 @@ mod app;
 #[cfg(windows)]
 mod hook;
 #[cfg(windows)]
+mod spell;
+#[cfg(windows)]
 mod sys;
 #[cfg(windows)]
 mod ui;

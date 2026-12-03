@@ -233,7 +233,7 @@ impl Engine {
         }
         let stroke = Stroke::new(k.key, k.mods.shift, k.caps);
         let layouts = self.layouts.as_ref().unwrap();
-        let Some(cur) = ctx.current.filter(|l| !layouts.get(*l).char(stroke).is_empty()) else {
+        let Some(cur) = ctx.current.filter(|l| layouts.find(*l).is_some_and(|x| !x.char(stroke).is_empty())) else {
             self.reset();
             return Response::pass();
         };
@@ -285,9 +285,9 @@ impl Engine {
         if self.auto_allowed(ctx) {
             let sp = self.speller.clone().unwrap();
             if self.settings.enabled {
-                if let Some(conv) = detector::decide(sp.as_ref(), &self.settings, &layouts, &strokes, from) {
+                if let Some((conv, to)) = detector::decide(sp.as_ref(), &self.settings, &layouts, &strokes, from) {
                     out = Some(conv);
-                    target = from.other();
+                    target = to;
                     undo_key = word_key(from, &typed);
                 }
             }
@@ -409,10 +409,11 @@ impl Engine {
                 }],
             };
         }
-        let Some(from) = ctx.current else { return Response::pass() };
-        let to = from.other();
+        let Some(from) = ctx.current.filter(|l| layouts.find(*l).is_some()) else { return Response::pass() };
+        let sp = self.speller.clone();
         if !self.buffer.is_empty() && self.buffer_lang == Some(from) {
             // Mid-word: convert what is typed so far and keep typing in the new layout.
+            let Some(to) = detector::pick_target(sp.as_deref(), &layouts, &self.buffer, from) else { return Response::pass() };
             let typed = layouts.get(from).text(&self.buffer);
             let text = layouts.get(to).text(&self.buffer);
             self.buffer_lang = Some(to);
@@ -427,11 +428,11 @@ impl Engine {
                 }],
             };
         }
-        if let Some((strokes, src)) = self.last_word.take() {
-            let dst = src.other();
+        if let Some((strokes, src)) = self.last_word.take().filter(|(_, l)| layouts.find(*l).is_some()) {
+            let Some(dst) = detector::pick_target(sp.as_deref(), &layouts, &strokes, src) else { return Response::pass() };
             let typed = layouts.get(src).text(&strokes);
             let out = layouts.get(dst).text(&strokes);
-            let key = word_key(src, &typed);
+            let key = detector::learn_always_key(&layouts, src, &typed, dst);
             self.settings.learn_always(&key);
             self.dirty = true;
             self.last_action = Some(Undo {
@@ -455,8 +456,11 @@ impl Engine {
                 ],
             };
         }
-        // Nothing to convert: just switch layout.
-        Response { swallow: false, actions: vec![Action::Switch(to)] }
+        // Nothing to convert: just switch to the next layout.
+        match layouts.others(from).first() {
+            Some(&to) => Response { swallow: false, actions: vec![Action::Switch(to)] },
+            None => Response::pass(),
+        }
     }
 
     /// For the front-end's status line.
