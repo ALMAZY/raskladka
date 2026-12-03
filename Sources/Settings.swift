@@ -52,6 +52,7 @@ struct GeneralTab: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section {
+                Toggle("Проверять обновления (раз в день спрашивает GitHub номер версии)", isOn: $store.checkUpdates)
                 Toggle("Запускать при входе в систему", isOn: Binding(
                     get: { login },
                     set: { on in

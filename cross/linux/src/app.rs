@@ -36,6 +36,10 @@ pub struct Shared {
     pub errors: Mutex<Vec<String>>,
     pub extension_ok: AtomicBool,
     pub saved_mtime: Mutex<Option<SystemTime>>,
+    /// A newer release, once a check found one.
+    pub update: Mutex<Option<raskladka_core::update::Release>>,
+    /// The result of a check started from the menu, shown in the menu.
+    pub update_note: Mutex<Option<String>>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -365,7 +369,7 @@ fn gnome_thread() {
 
 pub fn run() {
     if std::env::args().any(|a| a == "--version") {
-        println!("raskladka {}", env!("CARGO_PKG_VERSION"));
+        println!("raskladka {}", raskladka_core::update::VERSION);
         return;
     }
     let config = config_path();
@@ -384,6 +388,8 @@ pub fn run() {
         errors: Mutex::new(Vec::new()),
         extension_ok: AtomicBool::new(false),
         saved_mtime: Mutex::new(None),
+        update: Mutex::new(None),
+        update_note: Mutex::new(None),
     });
     let s = shared();
     if first_run {
@@ -399,6 +405,7 @@ pub fn run() {
     });
     std::thread::spawn(gnome_thread);
     crate::tray::start();
+    crate::update::spawn_checker();
 
     let out = match Out::new() {
         Ok(o) => o,

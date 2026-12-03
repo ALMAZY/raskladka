@@ -59,6 +59,10 @@ pub struct Shared {
     pub hook_ok: AtomicBool,
     /// "Пауза" in the tray menu: keys pass through untouched until "Продолжить".
     pub paused: AtomicBool,
+    /// A newer release, once a check found one.
+    pub update: Mutex<Option<raskladka_core::update::Release>>,
+    /// An update is being downloaded and installed.
+    pub updating: AtomicBool,
     pub ui_hwnd: AtomicIsize,
     pub debug: AtomicBool,
 }
@@ -202,6 +206,8 @@ fn install_spellers() {
 }
 
 pub fn run() {
+    // After an update the old copy may still be quitting: wait for it, remove its file.
+    crate::update::after_start();
     // One instance only.
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -236,6 +242,8 @@ pub fn run() {
         config,
         hook_ok: AtomicBool::new(false),
         paused: AtomicBool::new(false),
+        update: Mutex::new(None),
+        updating: AtomicBool::new(false),
         ui_hwnd: AtomicIsize::new(0),
         debug: AtomicBool::new(debug),
     });
@@ -250,6 +258,7 @@ pub fn run() {
     });
     crate::worker::spawn(rx);
     crate::hook::spawn();
+    crate::update::spawn_checker();
     crate::ui::run(first_run);
     shared().save();
 }

@@ -20,6 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_REFRESH: u32 = WM_APP + 2;
+/// Quit (from another thread: after an update the new copy is starting).
+const WM_APP_QUIT: u32 = WM_APP + 3;
 
 const CMD_ENABLED: usize = 1;
 const CMD_TYPOS: usize = 2;
@@ -28,6 +30,9 @@ const CMD_MODE: usize = 10; // + index in AppMode::ALL
 const CMD_SETTINGS: usize = 20;
 const CMD_QUIT: usize = 21;
 const CMD_PAUSE: usize = 22;
+const CMD_UPDATE: usize = 23;
+const CMD_UPDATE_PAGE: usize = 24;
+const CMD_CHECK: usize = 25;
 
 // Settings window controls.
 const ID_STATUS: i32 = 100;
@@ -38,6 +43,7 @@ const ID_HOTKEY: i32 = 104;
 const ID_SND_SWITCH: i32 = 105;
 const ID_SND_FIX: i32 = 106;
 const ID_AUTOSTART: i32 = 107;
+const ID_UPDATES: i32 = 108;
 const ID_APPS: i32 = 200;
 const ID_APP_EDIT: i32 = 201;
 const ID_APP_MODE: i32 = 202;
@@ -125,6 +131,43 @@ fn icon_state() -> (Option<Lang>, IconState) {
         IconState::Active
     };
     (lang, state)
+}
+
+/// Redraws the tray icon and the settings window (from any thread).
+pub fn refresh() {
+    let hwnd = shared().ui_hwnd.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe { PostMessageW(hwnd as HWND, WM_APP_REFRESH, 0, 0) };
+    }
+}
+
+/// Quits Raskladka (from any thread).
+pub fn quit() {
+    let hwnd = shared().ui_hwnd.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe { PostMessageW(hwnd as HWND, WM_APP_QUIT, 0, 0) };
+    }
+}
+
+/// A balloon notification from the tray icon (from any thread).
+pub fn notify(title: &str, text: &str) {
+    let hwnd = shared().ui_hwnd.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as HWND;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    for (d, s) in nid.szInfoTitle.iter_mut().zip(title.encode_utf16().take(63)) {
+        *d = s;
+    }
+    for (d, s) in nid.szInfo.iter_mut().zip(text.encode_utf16().take(255)) {
+        *d = s;
+    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
 
 fn tray_data() -> NOTIFYICONDATAW {
@@ -221,6 +264,13 @@ fn show_menu(hwnd: HWND) {
         append(m, MF_GRAYED, 0, "⇧⇧  отменить / перевести последнее слово");
         append(m, MF_GRAYED, 0, &hotkey_label(hotkey));
         append(m, MF_SEPARATOR, 0, "");
+        let update = s.update.lock().unwrap().clone();
+        match &update {
+            Some(r) if s.updating.load(Ordering::Relaxed) => append(m, MF_GRAYED, 0, &format!("Обновляю до {}…", r.version)),
+            Some(r) if crate::update::can_install(r) => append(m, MF_STRING, CMD_UPDATE, &format!("Обновить до {}", r.version)),
+            Some(r) => append(m, MF_STRING, CMD_UPDATE_PAGE, &format!("Доступна версия {}: открыть страницу", r.version)),
+            None => append(m, MF_STRING, CMD_CHECK, "Проверить обновления"),
+        }
         append(m, MF_STRING, CMD_SETTINGS, "Настройки…");
         append(m, MF_STRING, CMD_PAUSE, if paused { "Продолжить" } else { "Пауза" });
         append(m, MF_STRING, CMD_QUIT, "Выйти");
@@ -258,6 +308,11 @@ fn on_menu(cmd: usize, app: Option<&str>) {
             }
         }
         CMD_SETTINGS => open_settings(),
+        CMD_UPDATE => crate::update::start_install(),
+        CMD_UPDATE_PAGE => crate::update::open_page(),
+        CMD_CHECK => {
+            std::thread::spawn(|| crate::update::run_check(true));
+        }
         CMD_PAUSE => s.set_paused(!s.paused.load(Ordering::Relaxed)),
         CMD_QUIT => unsafe {
             let nid = tray_data();
@@ -307,6 +362,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_APP_REFRESH => {
             update_tray(false);
+            refresh_settings();
+            0
+        }
+        WM_APP_QUIT => {
+            let nid = tray_data();
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            PostQuitMessage(0);
             0
         }
         WM_TIMER => {
@@ -413,7 +475,8 @@ fn status_text() -> String {
     let s = shared();
     let e = s.engine();
     let mut lines = vec![if s.hook_ok.load(Ordering::Relaxed) {
-        "Перехват клавиатуры: работает.".to_string()
+        format!("Перехват клавиатуры: работает. Версия {}{}.", raskladka_core::update::VERSION,
+            s.update.lock().unwrap().as_ref().map_or(String::new(), |r| format!(", доступна {}", r.version)))
     } else {
         "Перехват клавиатуры НЕ запустился. Перезапустите Raskladka.".to_string()
     }];
@@ -462,6 +525,7 @@ fn refresh_settings() {
     set_check(ID_TYPOS, st.typos);
     set_check(ID_YO, st.yo);
     set_check(ID_AUTOSTART, sys::autostart_enabled());
+    set_check(ID_UPDATES, st.updates);
     unsafe {
         SendMessageW(item(ID_HOTKEY), CB_SETCURSEL, hotkey_index(st.selection_hotkey), 0);
         SendMessageW(item(ID_SND_SWITCH), CB_SETCURSEL, sound_index(&st.switch_sound), 0);
@@ -516,6 +580,7 @@ fn build_settings(hwnd: HWND) {
         100,
     );
     ctl(hwnd, "BUTTON", "Запускать при входе в Windows", CHECK, 0, ID_AUTOSTART, 16, 496, 380, 22);
+    ctl(hwnd, "BUTTON", "Проверять обновления (раз в день спрашивает GitHub номер версии)", CHECK, 0, ID_UPDATES, 16, 522, 788, 22);
 
     // Right column: programs.
     ctl(hwnd, "BUTTON", "Программы", BS_GROUPBOX_, 0, -1, 412, 10, 392, 240);
@@ -556,6 +621,7 @@ fn on_settings_command(id: i32, code: u32) {
             e.settings.yo = checked(ID_YO);
             e.reset();
         }
+        (ID_UPDATES, BN_CLICKED) => s.engine().settings.updates = checked(ID_UPDATES),
         (ID_AUTOSTART, BN_CLICKED) => {
             sys::set_autostart(checked(ID_AUTOSTART));
             changed = false;
@@ -664,7 +730,7 @@ fn open_settings() {
         let class = wide("RaskladkaSettings");
         let title = wide("Raskladka — настройки");
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut rc = RECT { left: 0, top: 0, right: scale(820), bottom: scale(534) };
+        let mut rc = RECT { left: 0, top: 0, right: scale(820), bottom: scale(556) };
         AdjustWindowRectEx(&mut rc, style, 0, 0);
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;

@@ -2,7 +2,9 @@
 # Windows and Linux builds of the Rust port (cross/): core tests on both systems,
 # release binaries as artifacts. The macOS app (Sources/): build and self-test.
 # Keyboard hooks need a real desktop and are not tested here.
-# A pushed version tag (v0.2.0) also publishes a GitHub Release with all three builds attached.
+# A pushed version tag (v0.2.0) also publishes a GitHub Release with all three builds attached,
+# each with a minisign signature (.minisig) if the secret MINISIGN_SECRET_KEY is set: the
+# Windows build checks it before installing an update. See "Обновления" in README.
 name: cross
 
 on:
@@ -45,7 +47,19 @@ jobs:
       - name: Core tests (same cases as the macOS self-test)
         run: cargo test -p raskladka-core -- --nocapture
 
+      - name: Windows tests (update signature check)
+        if: runner.os == 'Windows'
+        run: cargo test -p raskladka-windows
+
+      # A release build knows its version from the tag (v0.2.0 -> 0.2.0) and has the public
+      # key of the release signing key built in, from the repository variable.
+      - name: Version from the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: echo "RASKLADKA_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
       - name: Release build
+        env:
+          RASKLADKA_UPDATE_KEY: ${{ vars.RASKLADKA_UPDATE_KEY }}
         run: cargo build --release -p ${{ matrix.package }}
 
       - name: Package (Windows)
@@ -79,6 +93,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Version from the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: echo "RASKLADKA_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
       - name: Self-test (layout detection, short words, languages, selection cycle, ё)
         run: ./build.sh --test
 
@@ -108,6 +126,26 @@ jobs:
           cp artifacts/raskladka-windows-x86_64/raskladka.exe release/raskladka-windows-x86_64.exe
           cp artifacts/raskladka-linux-x86_64/raskladka-linux-x86_64.tar.gz release/
           cp artifacts/raskladka-macos/Raskladka-macos.zip release/
+          ls -l release
+
+      # Signs every file with the release signing key; the trusted comment names the release
+      # and the file, so a signature cannot be reused for another release. Without the
+      # secret the release goes out unsigned and the Windows build only offers its page.
+      - name: Sign (minisign)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::warning::MINISIGN_SECRET_KEY is not set: the release is not signed, the Windows build will not install it by itself"
+            exit 0
+          fi
+          sudo apt-get update -q && sudo apt-get install -y -q minisign
+          key="$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          for f in release/*; do
+            minisign -S -s "$key" -m "$f" -t "raskladka $GITHUB_REF_NAME $(basename "$f")" < /dev/null
+          done
+          rm -f "$key"
           ls -l release
 
       - name: Publish release

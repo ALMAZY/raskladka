@@ -124,6 +124,20 @@ enum SelfTest {
                                  ("темного", "тёмного"), ("все", nil), ("привет", nil), ("ещё", nil)] {
             check("yo \(text)", yo.apply(text), expected)
         }
+        // Update check: which release the "latest" page led to, and whether it is newer.
+        let tagPage = "https://github.com/ALMAZY/raskladka/releases/tag/"
+        check("update: release page", Updates.release(from: tagPage + "v0.2.0")?.version, "0.2.0")
+        check("update: trailing slash", Updates.release(from: tagPage + "v1.10.3/\n")?.version, "1.10.3")
+        check("update: no release yet", Updates.release(from: "https://github.com/ALMAZY/raskladka/releases")?.version, nil)
+        check("update: another repository", Updates.release(from: "https://github.com/other/raskladka/releases/tag/v9.0.0")?.version, nil)
+        check("update: not https", Updates.release(from: "http://github.com/ALMAZY/raskladka/releases/tag/v9.0.0")?.version, nil)
+        check("update: odd tag", Updates.release(from: tagPage + "v9.0.0%2F..")?.version, nil)
+        check("update: not a version", Updates.release(from: tagPage + "nightly")?.version, nil)
+        for (latest, current, newer) in [("0.2.0", "0.1.0", true), ("0.1.0", "0.1.0", false), ("0.1.0", "0.2.0", false),
+                                         ("0.10.0", "0.9.1", true), ("1.0", "0.9.9", true), ("1.0", "1.0.0", false),
+                                         ("x", "0.1.0", false), ("1.2.3.4", "0.1.0", false)] {
+            check("update: \(latest) newer than \(current)", String(Updates.isNewer(latest, than: current)), String(newer))
+        }
         print(failed == 0 ? "ALL PASSED" : "\(failed) FAILED")
         return failed == 0 ? 0 : 1
     }
@@ -141,6 +155,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var retryTimer: Timer?
     var lastApp: NSRunningApplication?
     var settingsWindow: NSWindow?
+    /// A newer release, once a check found one.
+    var update: Updates.Release?
+    var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -181,6 +198,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         refreshTitle()
+
+        // Update checks: a minute after start, then once a day, while the setting is on.
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.autoCheckUpdates()
+            self.updateTimer = Timer.scheduledTimer(withTimeInterval: Updates.checkEvery, repeats: true) { [weak self] _ in
+                self?.autoCheckUpdates()
+            }
+        }
+    }
+
+    func autoCheckUpdates() {
+        guard store.checkUpdates else { return }
+        Updates.check { [weak self] result in
+            if case .success(let r) = result { self?.update = r }
+        }
     }
 
     var currentMode: AppMode { store.mode(lastApp?.bundleIdentifier) }
@@ -208,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             lines.append("Раскладки: включите хотя бы две в настройках клавиатуры.")
         }
+        lines.append("Версия \(Updates.current)" + (update.map { ", доступна \($0.version)." } ?? "."))
         return lines.joined(separator: "\n")
     }
 
@@ -263,6 +297,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(disabled("⇧⇧  отменить / перевести последнее слово"))
         menu.addItem(disabled("⌥⇧  перевести выделенное (ещё раз: следующая раскладка)"))
         menu.addItem(.separator())
+        if let r = update {
+            menu.addItem(item("Доступна версия \(r.version): скачать…", #selector(openUpdatePage)))
+        } else {
+            menu.addItem(item("Проверить обновления", #selector(checkUpdatesNow)))
+        }
         menu.addItem(item("Настройки…", #selector(openSettings), key: ","))
         menu.addItem(item(engine.paused ? "Продолжить" : "Пауза", #selector(togglePause)))
         menu.addItem(item("Выйти", #selector(quit), key: "q"))
@@ -312,6 +351,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+
+    @objc func openUpdatePage() {
+        NSWorkspace.shared.open(update?.page ?? Updates.latestPage)
+    }
+
+    /// "Проверить обновления" in the menu: asks now and says what it found.
+    @objc func checkUpdatesNow() {
+        Updates.check { [weak self] result in
+            guard let self else { return }
+            let alert = NSAlert()
+            var found: Updates.Release?
+            switch result {
+            case .success(let r?):
+                self.update = r
+                found = r
+                alert.messageText = "Доступна версия \(r.version)"
+                alert.informativeText = "У вас \(Updates.current). На странице выпуска есть Raskladka-macos.zip. После замены программы macOS попросит снова выдать ей Универсальный доступ."
+                alert.addButton(withTitle: "Открыть страницу")
+                alert.addButton(withTitle: "Позже")
+            case .success(nil):
+                alert.messageText = "У вас последняя версия: \(Updates.current)"
+            case .failure(let e):
+                alert.messageText = "Не удалось проверить обновления"
+                alert.informativeText = e.localizedDescription
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn, let r = found {
+                NSWorkspace.shared.open(r.page)
+            }
+        }
     }
 
     @objc func quit() { NSApp.terminate(nil) }

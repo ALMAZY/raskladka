@@ -171,6 +171,43 @@ impl ksni::Tray for Tray {
         };
         items.push(StandardItem { label: hk, enabled: false, ..Default::default() }.into());
         items.push(MenuItem::Separator);
+        let update = s.update.lock().unwrap().clone();
+        let note = s.update_note.lock().unwrap().clone();
+        match update {
+            Some(r) => items.push(
+                StandardItem {
+                    label: format!("Доступна версия {}: открыть страницу", r.version),
+                    activate: Box::new(|_| crate::update::open_page()),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            None => {
+                if let Some(n) = note {
+                    items.push(StandardItem { label: n, enabled: false, ..Default::default() }.into());
+                }
+                items.push(
+                    StandardItem {
+                        label: "Проверить обновления".into(),
+                        activate: Box::new(|_| {
+                            std::thread::spawn(|| crate::update::run_check(true));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+        items.push(
+            CheckmarkItem {
+                label: "Проверять обновления раз в день".into(),
+                checked: st.updates,
+                activate: Box::new(|t| toggle(t, |s| s.updates = !s.updates)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(MenuItem::Separator);
         items.push(
             StandardItem {
                 label: "Открыть файл настроек…".into(),
