@@ -54,6 +54,34 @@ fn layout_detection() {
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
+/// Abbreviations typed in the right layout stay; short words in the wrong layout still change.
+#[test]
+fn short_words_and_abbreviations() {
+    let sp = speller();
+    let ls = layouts();
+    let st = Settings::default();
+    use Lang::{En, Ru};
+    let cases: &[(&str, Lang, Option<&str>)] = &[
+        // Left alone: Hunspell knows "jr", "hr", "ha", "ля", "кг", "св", "сущ"...
+        ("ок", Ru, None), ("ОК", Ru, None), ("Ок,", Ru, None), ("РК", Ru, None), ("РФ", Ru, None),
+        ("тг", Ru, None), ("зп", Ru, None), ("спб", Ru, None), ("кг", Ru, None), ("см", Ru, None),
+        ("KZ", En, None), ("RU", En, None), ("UK", En, None), ("cd", En, None), ("CEO", En, None),
+        ("ceo", En, None), ("cfg", En, None), ("afk", En, None), ("hr", En, None), ("ok", En, None), ("vs", En, None), ("jr", En, None),
+        ("Jr.", En, None),
+        // Still changed: common short words in the wrong layout.
+        ("lf", En, Some("да")), ("yt", En, Some("не")), ("jy", En, Some("он")), ("Ns", En, Some("Ты")),
+        ("nj", En, Some("то")), ("pf", En, Some("за")), ("yj", En, Some("но")),
+        ("ещ", Ru, Some("to")), ("шы", Ru, Some("is")), ("шт", Ru, Some("in")), ("щт", Ru, Some("on")),
+        ("щл", Ru, Some("ok")), ("ьн", Ru, Some("my")),
+    ];
+    let mut failed = vec![];
+    for (text, lang, expected) in cases {
+        let strokes = ls.get(*lang).strokes_for(text).unwrap_or_else(|| panic!("{text} not typeable"));
+        check(&mut failed, &format!("{text} [{}]", lang.code()), decide(sp.as_ref(), &st, &ls, &strokes, *lang), *expected);
+    }
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
 #[test]
 fn learned_words() {
     let sp = speller();

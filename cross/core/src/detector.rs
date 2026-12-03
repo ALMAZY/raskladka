@@ -72,6 +72,24 @@ pub fn word_key(lang: Lang, typed: &str) -> String {
 /// They are never treated as words, so the common reading wins.
 const NOT_WORDS: &[&str] = &["еру", "шт", "иге", "ша", "pf", "ult", "ye"];
 
+/// Two-letter strings count as words only if they are listed here. Hunspell accepts
+/// many two-letter abbreviations ("кг", "ул", "св", "hr", "jr", "cd"), and they collide
+/// with common abbreviations of the other language: "ок" would become "jr", "РК" "HR",
+/// "РФ" "HA", "KZ" "ЛЯ", "RU" "КГ".
+const SHORT_EN: &[&str] = &[
+    "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "id", "if", "in", "is", "it", "jr", "me", "my",
+    "no", "of", "oh", "ok", "on", "or", "so", "to", "up", "us", "vs", "we",
+];
+const SHORT_RU: &[&str] = &[
+    "аж", "ай", "ах", "бы", "во", "вы", "да", "до", "ее", "её", "ей", "же", "за", "из", "им", "их", "ко", "ли",
+    "мы", "на", "не", "ни", "но", "ну", "об", "ой", "ок", "он", "от", "ох", "по", "со", "та", "те", "то", "ту",
+    "ты", "уж", "ух", "эй", "эх",
+];
+
+/// Abbreviations Hunspell lacks whose other-layout reading is a rare word
+/// ("ceo" -> "сущ", "cfg" -> "сап", "afk" -> "фал"). They count as words, so they stay.
+const EXTRA_WORDS: &[&str] = &["afk", "ceo", "cfg"];
+
 /// True if `s` (punctuation trimmed from both ends) is a real word in `lang`.
 /// Checked in lower case, because spell checkers accept short capitalised strings
 /// ("Еру", "Yt") as possible names. `allow_names` also accepts a capitalised form
@@ -97,6 +115,13 @@ pub fn is_word(sp: &dyn Speller, s: &str, lang: Lang, allow_names: bool) -> bool
     let lower = word.to_lowercase();
     if NOT_WORDS.contains(&lower.as_str()) {
         return false;
+    }
+    if core.len() == 2 {
+        let short = if lang == Lang::En { SHORT_EN } else { SHORT_RU };
+        return short.contains(&lower.as_str());
+    }
+    if EXTRA_WORDS.contains(&lower.as_str()) {
+        return true;
     }
     if sp.check(&lower, lang) {
         return true;
