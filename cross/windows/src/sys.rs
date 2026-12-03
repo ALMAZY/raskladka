@@ -330,8 +330,8 @@ pub fn focused_edit_is_password() -> bool {
 
 // ---------- Sounds ----------
 
-/// Sound choices: Windows sound aliases. "" = silent.
-pub const SOUNDS: &[(&str, &str)] = &[
+/// Windows event sounds (aliases): they follow the user's sound scheme. "" = silent.
+const ALIASES: &[(&str, &str)] = &[
     ("", "Без звука"),
     ("SystemAsterisk", "Звездочка"),
     ("SystemDefault", "Стандартный звук"),
@@ -340,12 +340,49 @@ pub const SOUNDS: &[(&str, &str)] = &[
     ("SystemQuestion", "Вопрос"),
 ];
 
-pub fn play(alias: &str) {
-    if alias.is_empty() {
+/// Defaults, like the macOS version: a tick when the layout switches, a softer sound for fixes.
+pub const DEFAULT_SWITCH_SOUND: &str = "Windows Navigation Start";
+pub const DEFAULT_FIX_SOUND: &str = "Windows Information Bar";
+
+/// %WINDIR%\Media, where Windows keeps its sound files.
+fn media_dir() -> PathBuf {
+    std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("Media")
+}
+
+/// Sound choices as (stored value, title): silence, the event sounds, then every sound file
+/// of %WINDIR%\Media by name, without the long ringtones and alarms.
+pub fn sounds() -> &'static [(String, String)] {
+    static LIST: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut files: Vec<String> = std::fs::read_dir(media_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")))
+            .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+            .filter(|n| !n.starts_with("Alarm") && !n.starts_with("Ring"))
+            .collect();
+        files.sort_by_key(|n| n.to_lowercase());
+        let mut v: Vec<(String, String)> = ALIASES.iter().map(|(a, t)| (a.to_string(), t.to_string())).collect();
+        v.extend(files.into_iter().map(|n| (n.clone(), n)));
+        v
+    })
+}
+
+/// Plays a sound file of %WINDIR%\Media by name, or an event sound alias.
+pub fn play(name: &str) {
+    if name.is_empty() {
         return;
     }
-    let w = wide(alias);
-    unsafe { PlaySoundW(w.as_ptr(), null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
+    let file = media_dir().join(format!("{name}.wav"));
+    if file.is_file() {
+        let w = wide(&file.to_string_lossy());
+        unsafe { PlaySoundW(w.as_ptr(), null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT) };
+    } else {
+        let w = wide(name);
+        unsafe { PlaySoundW(w.as_ptr(), null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
+    }
 }
 
 // ---------- Autostart ----------
