@@ -57,6 +57,8 @@ pub struct Shared {
     pub start: Instant,
     pub config: PathBuf,
     pub hook_ok: AtomicBool,
+    /// "Пауза" in the tray menu: keys pass through untouched until "Продолжить".
+    pub paused: AtomicBool,
     pub ui_hwnd: AtomicIsize,
     pub debug: AtomicBool,
 }
@@ -130,6 +132,13 @@ impl Shared {
         if let Some(l) = self.hkls.lock().unwrap().lang_of(hkl) {
             *self.pending_switch.lock().unwrap() = Some((l, Instant::now()));
         }
+    }
+
+    /// Pauses or resumes Raskladka without quitting; either way the word state is forgotten.
+    pub fn set_paused(&self, on: bool) {
+        self.paused.store(on, Ordering::Relaxed);
+        *self.cycle.lock().unwrap() = None;
+        self.engine().reset();
     }
 
     /// Saves settings now.
@@ -226,6 +235,7 @@ pub fn run() {
         start: Instant::now(),
         config,
         hook_ok: AtomicBool::new(false),
+        paused: AtomicBool::new(false),
         ui_hwnd: AtomicIsize::new(0),
         debug: AtomicBool::new(debug),
     });
