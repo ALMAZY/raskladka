@@ -104,9 +104,16 @@ enum SelfTest {
         } else {
             print("SKIP  German: no German layout or spell checker here")
         }
-        // Typos.
+        // Typos. They come from the macOS autocorrection; a build machine may have none for
+        // Russian, so those cases are skipped there rather than failed.
+        let ruAutocorrection = NSSpellChecker.shared.correction(
+            forWordRange: NSRange(location: 0, length: ("превет" as NSString).length), in: "превет",
+            language: "ru", inSpellDocumentWithTag: 0) != nil
         for (text, lang, expected) in [("превет", "ru", "привет"), ("Превет,", "ru", "Привет,"), ("teh", "en", nil),
                                        ("recieve", "en", "receive"), ("привет", "ru", nil), ("Kipsala", "en", nil)] {
+            if lang == "ru", expected != nil, !ruAutocorrection {
+                print("SKIP  typo \(text): no Russian autocorrection on this machine"); continue
+            }
             check("typo \(text)", det.typoFix(text, lang: lang), expected)
         }
         // Ё.
