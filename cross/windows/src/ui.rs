@@ -176,7 +176,7 @@ fn append(menu: HMENU, flags: u32, id: usize, text: &str) {
 fn hotkey_label(h: SelectionHotkey) -> String {
     match h {
         SelectionHotkey::Off => "перевод выделенного выключен".into(),
-        _ => format!("{}  перевести выделенный текст", h.title()),
+        _ => format!("{}  перевести выделенное (ещё раз: следующая раскладка)", h.title()),
     }
 }
 

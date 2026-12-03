@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Carries out engine actions: synthetic input, layout switches, clipboard, sounds.
 
-use crate::app::{log, shared};
+use crate::app::{log, shared, Cycle};
 use crate::sys::{self, clipboard};
 use crate::ui::WM_APP_REFRESH;
-use raskladka_core::detector::convert_text;
-use raskladka_core::{Action, Sound};
+use raskladka_core::detector::cycle_text;
+use raskladka_core::{Action, Layout, Sound};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -33,10 +33,15 @@ fn in_password_field(uia: Option<&IUIAutomation>) -> bool {
     }
 }
 
-fn convert_selection() {
-    let s = shared();
-    let Some(layouts) = s.engine().layouts.clone() else { return };
-    let saved = clipboard::save();
+/// The hotkey pressed again within this time, with nothing typed or clicked since,
+/// takes our last result on to the next layout.
+const CYCLE_AGAIN: Duration = Duration::from_secs(5);
+/// Longer results are not selected again by the cycle (one arrow key per character).
+const CYCLE_MAX_CHARS: usize = 2000;
+
+/// Copies the selection; the clipboard change also tells that the program has handled
+/// all the input sent before. None if nothing was copied.
+fn copy_selection() -> Option<String> {
     clipboard::clear();
     let seq = clipboard::sequence();
     sys::ctrl_combo(VK_C);
@@ -44,20 +49,57 @@ fn convert_selection() {
     while clipboard::sequence() == seq && t.elapsed() < Duration::from_millis(400) {
         std::thread::sleep(Duration::from_millis(15));
     }
-    let converted = clipboard::text().filter(|t| !t.is_empty()).and_then(|t| convert_text(&t, &layouts));
-    match converted {
-        None => clipboard::restore(&saved),
-        Some((out, target)) => {
-            clipboard::set_text(&out);
-            sys::ctrl_combo(VK_V);
-            std::thread::sleep(Duration::from_millis(80));
-            s.switch_to(target);
-            s.engine().reset();
-            // Give the program time to read the clipboard before restoring it.
-            std::thread::sleep(Duration::from_millis(500));
-            clipboard::restore(&saved);
+    clipboard::text().filter(|t| !t.is_empty())
+}
+
+/// Copies the selection, rewrites it for the next installed layout and pastes it.
+/// Pressed again right away, replaces that result with the next layout, and so on in a circle.
+fn convert_selection() {
+    let s = shared();
+    let list = sys::all_layouts();
+    let tables: Vec<Layout> = list.iter().map(|(_, l)| l.clone()).collect();
+    let now_hkl = sys::current_hkl();
+    let current = list.iter().position(|(h, _)| *h == now_hkl);
+    let events = s.events.load(Ordering::Relaxed);
+    let again = s.cycle.lock().unwrap().take().filter(|c| c.events == events && c.at.elapsed() < CYCLE_AGAIN);
+    let steps = |t: &str| t.chars().filter(|&ch| ch != '\r').count();
+    let again = again.filter(|c| steps(&c.text) <= CYCLE_MAX_CHARS);
+    let saved = clipboard::save();
+
+    let converted = match &again {
+        Some(c) => {
+            // Select our previous result again (the caret is right after it; "\r\n" is one
+            // step) and replace it only if it is still exactly there.
+            sys::select_left(steps(&c.text));
+            let norm = |t: &str| t.replace("\r\n", "\n");
+            if copy_selection().map(|t| norm(&t)) != Some(norm(&c.text)) {
+                sys::collapse_right();
+                clipboard::restore(&saved);
+                log("cycle: previous result not found, nothing changed");
+                return;
+            }
+            let from = list.iter().position(|(h, _)| *h == c.hkl);
+            cycle_text(&c.text, &tables, current, from)
         }
-    }
+        None => copy_selection().and_then(|t| cycle_text(&t, &tables, current, None)),
+    };
+    let Some((out, i)) = converted else {
+        if again.is_some() {
+            sys::collapse_right();
+        }
+        clipboard::restore(&saved);
+        return;
+    };
+    clipboard::set_text(&out);
+    sys::ctrl_combo(VK_V);
+    std::thread::sleep(Duration::from_millis(80));
+    let hkl = list[i].0;
+    s.switch_hkl(hkl);
+    s.engine().reset();
+    *s.cycle.lock().unwrap() = Some(Cycle { text: out, hkl, events, at: Instant::now() });
+    // Give the program time to read the clipboard before restoring it.
+    std::thread::sleep(Duration::from_millis(500));
+    clipboard::restore(&saved);
 }
 
 fn run(actions: Vec<Action>, uia: Option<&IUIAutomation>) {

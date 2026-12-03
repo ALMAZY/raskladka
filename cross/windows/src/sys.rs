@@ -80,6 +80,20 @@ pub fn resend_boundary(key: u16) {
     send(&tap(vk, ext)[..1]);
 }
 
+/// Shift+Left `n` times: selects the `n` characters before the caret.
+pub fn select_left(n: usize) {
+    let [sd, su] = tap(VK_SHIFT, false);
+    let mut v = vec![sd];
+    v.extend((0..n).flat_map(|_| tap(VK_LEFT, true)));
+    v.push(su);
+    send(&v);
+}
+
+/// Right arrow: drops a selection, leaving the caret at its end.
+pub fn collapse_right() {
+    send(&tap(VK_RIGHT, true));
+}
+
 /// Ctrl+<vk>, e.g. Ctrl+C.
 pub fn ctrl_combo(vk: u16) {
     let mut v = Vec::new();
@@ -147,9 +161,8 @@ fn to_unicode(vk: u32, scan: u32, shift: bool, hkl: isize) -> String {
     }
 }
 
-/// Builds the key table of an installed layout; falls back to the built-in table
-/// when the layout does not look like a normal one.
-fn layout_from_hkl(hkl: isize, lang: Lang) -> Layout {
+/// The key table of an installed layout as Windows reports it.
+fn table_from_hkl(hkl: isize, lang: Lang) -> Layout {
     let entries: Vec<(u16, String, String)> = US
         .iter()
         .filter_map(|&(code, _, _)| {
@@ -157,7 +170,22 @@ fn layout_from_hkl(hkl: isize, lang: Lang) -> Layout {
             (vk != 0).then(|| (code, to_unicode(vk, code as u32, false, hkl), to_unicode(vk, code as u32, true, hkl)))
         })
         .collect();
-    let l = Layout::new(lang, format!("{:08X}", hkl as usize & 0xFFFF_FFFF), entries);
+    Layout::new(lang, format!("{:08X}", hkl as usize & 0xFFFF_FFFF), entries)
+}
+
+/// Every installed layout in the user's order, with its key table, for the selection
+/// hotkey, which cycles through all of them. Only the tables matter there, not `lang`.
+pub fn all_layouts() -> Vec<(isize, Layout)> {
+    layout_list()
+        .into_iter()
+        .map(|h| (h, table_from_hkl(h, if primary_lang(h) == 0x19 { Lang::Ru } else { Lang::En })))
+        .collect()
+}
+
+/// Builds the key table of an installed layout; falls back to the built-in table
+/// when the layout does not look like a normal one.
+fn layout_from_hkl(hkl: isize, lang: Lang) -> Layout {
+    let l = table_from_hkl(hkl, lang);
     let need = if lang == Lang::En { 26 } else { 32 };
     if l.letter_count() >= need {
         l

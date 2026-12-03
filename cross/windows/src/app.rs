@@ -7,7 +7,7 @@ use crate::sys::{self, Hkls};
 use crate::worker::Job;
 use raskladka_core::{AppMode, Ctx, Engine, Hunspell, Lang, SelectionHotkey, Settings, Speller, Yo};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,8 +28,22 @@ pub struct Front {
     pub blocked: bool,
 }
 
+/// The last selection conversion: the hotkey pressed again right away goes on to the next layout.
+pub struct Cycle {
+    /// What we pasted; the caret is right after it.
+    pub text: String,
+    /// Its layout.
+    pub hkl: isize,
+    /// `Shared::events` when it was pasted: anything typed or clicked since ends the cycle.
+    pub events: u64,
+    pub at: Instant,
+}
+
 pub struct Shared {
     pub engine: Mutex<Engine>,
+    /// Key presses (not modifiers) and mouse clicks by the user, counted by the hook.
+    pub events: AtomicU64,
+    pub cycle: Mutex<Option<Cycle>>,
     pub hkls: Mutex<Hkls>,
     pub front: Mutex<Front>,
     /// Layout we just asked for; the program may take a moment to switch.
@@ -103,8 +117,15 @@ impl Shared {
 
     pub fn switch_to(&self, l: Lang) {
         let hkl = self.hkls.lock().unwrap().get(l);
+        self.switch_hkl(hkl);
+    }
+
+    /// Switches to any installed layout; remembers the request if it is English or Russian.
+    pub fn switch_hkl(&self, hkl: isize) {
         sys::switch_layout(hkl);
-        *self.pending_switch.lock().unwrap() = Some((l, Instant::now()));
+        if let Some(l) = self.hkls.lock().unwrap().lang_of(hkl) {
+            *self.pending_switch.lock().unwrap() = Some((l, Instant::now()));
+        }
     }
 
     /// Saves settings now.
@@ -167,6 +188,8 @@ pub fn run() {
 
     let _ = SHARED.set(Shared {
         engine: Mutex::new(engine),
+        events: AtomicU64::new(0),
+        cycle: Mutex::new(None),
         hkls: Mutex::new(hkls),
         front: Mutex::new(Front::default()),
         pending_switch: Mutex::new(None),
