@@ -98,10 +98,14 @@ fn dispatch(r: Response, dirty: bool) {
 fn on_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let vk = kb.vkCode as u16;
+    let s = shared();
     if vk == VK_PACKET {
+        // Text from voice typing, the emoji panel and the like: it still ends a selection cycle.
+        if down {
+            s.events.fetch_add(1, Ordering::Relaxed);
+        }
         return false;
     }
-    let s = shared();
     let extended = kb.flags & LLKHF_EXTENDED != 0;
 
     let mut held = HELD.with(Cell::get);
@@ -122,6 +126,7 @@ fn on_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     if !down {
         return false;
     }
+    s.events.fetch_add(1, Ordering::Relaxed);
     let key = evdev_code(kb);
     log(&format!("key vk={vk:#04x} sc={:#04x} flags={:#x} -> {key}", kb.scanCode, kb.flags));
     let caps = unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0;
@@ -150,6 +155,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let ms = &*(lparam as *const MSLLHOOKSTRUCT);
         let click = matches!(wparam as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
         if click && ms.dwExtraInfo != MARKER {
+            shared().events.fetch_add(1, Ordering::Relaxed);
             shared().engine().mouse_down();
         }
     }

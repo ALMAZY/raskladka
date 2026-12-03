@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Decides whether a finished word was typed in the wrong layout, or has a typo.
 
-use crate::layout::{Lang, Layouts, Stroke};
+use crate::layout::{Lang, Layout, Layouts, Stroke};
 use crate::settings::Settings;
 
 /// Spell checking for the two languages.
@@ -228,4 +228,49 @@ pub fn convert_text(s: &str, layouts: &Layouts) -> Option<(String, Lang)> {
         })
         .collect();
     Some((out, dst))
+}
+
+/// `s` retyped with the same keys in `dst`. Whitespace, characters `src` lacks and keys
+/// `dst` lacks stay as they are.
+fn retype(s: &str, src: &Layout, dst: &Layout) -> String {
+    s.chars()
+        .map(|c| match src.stroke_for(c) {
+            Some(st) if !c.is_whitespace() => Some(dst.char(st)).filter(|t| !t.is_empty()).unwrap_or_else(|| c.to_string()),
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
+/// The selection hotkey with any number of layouts: `s` rewritten for the next layout of
+/// `list` (the user's layouts, in their order), so pressing the hotkey again cycles through
+/// them. Only the key tables are used; `lang` of these layouts does not matter.
+///
+/// `from` is the layout `s` is in when it is known (our own previous result). Otherwise it is
+/// the layout that types most of the letters of `s`, preferring `current`, then list order.
+/// Layouts that would leave the text unchanged are skipped (Latin layouts often agree).
+/// Returns the new text and the index of its layout.
+pub fn cycle_text(s: &str, list: &[Layout], current: Option<usize>, from: Option<usize>) -> Option<(String, usize)> {
+    let n = list.len();
+    if n < 2 {
+        return None;
+    }
+    let src = match from.filter(|&i| i < n) {
+        Some(i) => i,
+        None => {
+            let letters: Vec<char> = s.chars().filter(|c| c.is_alphabetic()).collect();
+            let score = |l: &Layout| letters.iter().filter(|&&c| l.stroke_for(c).is_some()).count();
+            let best = list.iter().map(score).max().unwrap_or(0);
+            if best == 0 {
+                return None;
+            }
+            match current.filter(|&i| i < n && score(&list[i]) == best) {
+                Some(i) => i,
+                None => list.iter().position(|l| score(l) == best)?,
+            }
+        }
+    };
+    (1..n).map(|k| (src + k) % n).find_map(|i| {
+        let out = retype(s, &list[src], &list[i]);
+        (out != s).then_some((out, i))
+    })
 }

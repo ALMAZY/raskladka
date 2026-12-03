@@ -2,9 +2,9 @@
 //! The same cases as the macOS self-test (`SelfTest` in Sources/main.swift),
 //! plus engine flows: ⇧⇧ undo, ⇧⇧ convert, learning by retyping, the selection hotkey.
 
-use raskladka_core::detector::{convert_text, decide, typo_fix, word_key};
+use raskladka_core::detector::{convert_text, cycle_text, decide, typo_fix, word_key};
 use raskladka_core::engine::{Action, Ctx, Engine, KeyPress, Mods, Sound};
-use raskladka_core::layout::{keys, Lang, Layouts};
+use raskladka_core::layout::{keys, Lang, Layout, Layouts, US};
 use raskladka_core::settings::{AppMode, SelectionHotkey, Settings};
 use raskladka_core::{Hunspell, Speller, Yo};
 use std::sync::{Arc, OnceLock};
@@ -78,6 +78,57 @@ fn selection_conversion() {
     }
     assert_eq!(convert_text("ghbdtn", &ls).unwrap().1, Lang::Ru);
     assert_eq!(convert_text("123", &ls), None);
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// A German-like table (y and z swapped, umlauts) and a Greek one, for the cycling hotkey.
+fn test_layouts() -> Vec<Layout> {
+    let de: Vec<(u16, String, String)> = US
+        .iter()
+        .map(|&(k, p, s)| match k {
+            21 => (k, "z".into(), "Z".into()),
+            44 => (k, "y".into(), "Y".into()),
+            26 => (k, "ü".into(), "Ü".into()),
+            39 => (k, "ö".into(), "Ö".into()),
+            40 => (k, "ä".into(), "Ä".into()),
+            _ => (k, p.into(), s.into()),
+        })
+        .collect();
+    let greek_letters = [
+        (17, "ς"), (18, "ε"), (19, "ρ"), (20, "τ"), (21, "υ"), (22, "θ"), (23, "ι"), (24, "ο"), (25, "π"),
+        (30, "α"), (31, "σ"), (32, "δ"), (33, "φ"), (34, "γ"), (35, "η"), (36, "ξ"), (37, "κ"), (38, "λ"),
+        (44, "ζ"), (45, "χ"), (46, "ψ"), (47, "ω"), (48, "β"), (49, "ν"), (50, "μ"),
+    ];
+    let el: Vec<(u16, String, String)> = greek_letters.iter().map(|&(k, c)| (k, c.to_string(), c.to_uppercase())).collect();
+    vec![Layout::us(), Layout::ru(), Layout::new(Lang::En, "de", de), Layout::new(Lang::En, "el", el)]
+}
+
+#[test]
+fn selection_cycle() {
+    let mut failed = vec![];
+    let two = vec![Layout::us(), Layout::ru()];
+    let all = test_layouts();
+    let mut c = |label: &str, got: Option<(String, usize)>, expected: Option<(&str, usize)>| {
+        let got = got.map(|(t, i)| format!("{t} [{i}]"));
+        let expected = expected.map(|(t, i)| format!("{t} [{i}]"));
+        check(&mut failed, label, got, expected.as_deref());
+    };
+    // Two layouts: the same as before, and pressing again on our result goes back.
+    c("two: ghbdtn vbh", cycle_text("ghbdtn vbh", &two, Some(0), None), Some(("привет мир", 1)));
+    c("two: руддщ", cycle_text("руддщ", &two, Some(1), None), Some(("hello", 0)));
+    c("two: again", cycle_text("привет мир", &two, None, Some(1)), Some(("ghbdtn vbh", 0)));
+    c("two: digits only", cycle_text("123 ,.", &two, Some(0), None), None);
+    // Four layouts: EN -> RU -> DE -> EL -> EN, skipping a layout that changes nothing.
+    c("four: from en", cycle_text("zeit", &all, Some(0), None), Some(("яуше", 1)));
+    c("four: ru -> de", cycle_text("яуше", &all, None, Some(1)), Some(("yeit", 2)));
+    c("four: de -> el", cycle_text("yeit", &all, None, Some(2)), Some(("ζειτ", 3)));
+    c("four: el -> en", cycle_text("ζειτ", &all, None, Some(3)), Some(("zeit", 0)));
+    c("four: Greek source", cycle_text("γεια", &all, None, None), Some(("geia", 0)));
+    // Latin text with no y, z or umlauts is the same in en and de: de is skipped.
+    let en_de_ru = vec![Layout::us(), all[2].clone(), Layout::ru()];
+    c("en, de, ru: de skipped", cycle_text("ghbdtn", &en_de_ru, Some(0), None), Some(("привет", 2)));
+    // A tie between Latin layouts goes to the current one.
+    c("four: tie, current de", cycle_text("zeit", &all, Some(2), None), Some(("υειτ", 3)));
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
