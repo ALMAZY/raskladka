@@ -41,6 +41,12 @@ final class Engine {
     private var chordKeyPressed = false
     private var chordStart: TimeInterval = 0
     private var lastShiftTap: TimeInterval = 0
+    /// "Пауза" in the menu: every event passes through untouched until "Продолжить".
+    private(set) var paused = false
+    /// Key presses and mouse clicks by the user: anything since a selection conversion ends its cycle.
+    private var events = 0
+    /// The last selection conversion: the hotkey pressed again right away goes on to the next layout.
+    private var cycle: (text: String, layoutID: String, events: Int, at: TimeInterval)?
 
     init(layouts: Layouts, detector: Detector, store: Store, yo: Yo) {
         self.layouts = layouts
@@ -87,6 +93,13 @@ final class Engine {
         pendingReject = nil; rejected = nil
     }
 
+    /// Pauses or resumes without quitting; either way the word state is forgotten.
+    func setPaused(_ on: Bool) {
+        paused = on
+        resetAll()
+        chordPeak = []; lastShiftTap = 0; cycle = nil
+    }
+
     // MARK: Event handling
 
     func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -95,9 +108,10 @@ final class Engine {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return pass
         }
-        if event.getIntegerValueField(.eventSourceUserData) == marker { return pass }
+        if event.getIntegerValueField(.eventSourceUserData) == marker || paused { return pass }
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            events += 1
             resetAll(); chordKeyPressed = true; lastShiftTap = 0
             return pass
         case .flagsChanged:
@@ -117,6 +131,7 @@ final class Engine {
     private func handleKey(_ event: CGEvent) -> Bool {
         chordKeyPressed = true
         lastShiftTap = 0
+        events += 1
         guard active else { resetAll(); return true }
         let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
@@ -159,8 +174,7 @@ final class Engine {
         let strokes = buffer
         let layoutID = bufferLayoutID
         buffer = []
-        guard !strokes.isEmpty, let from = layouts.current(), from.id == layoutID,
-              let to = layouts.other(from) else { return true }
+        guard !strokes.isEmpty, let from = layouts.current(), from.id == layoutID else { return true }
         let isSpace = code == 49
         let typed = from.text(strokes)
 
@@ -179,8 +193,8 @@ final class Engine {
         var target = from
         var undoKey = ""
         if autoAllowed {
-            if store.enabled, let conv = detector.decide(strokes, from: from, to: to) {
-                out = conv; target = to; undoKey = Detector.key(from.lang, typed)
+            if store.enabled, let r = detector.decide(strokes, from: from, layouts: layouts) {
+                out = r.0; target = r.1; undoKey = Detector.key(from.lang, typed)
             } else if store.typos, let fixed = detector.typoFix(typed, lang: from.lang) {
                 out = fixed; undoKey = "fix:" + splitCore(typed).1.lowercased()
             }
@@ -256,9 +270,10 @@ final class Engine {
             onConvert?()
             return
         }
-        guard let from = layouts.current(), let to = layouts.other(from) else { return }
+        guard let from = layouts.current() else { return }
         if !buffer.isEmpty {
             // Mid-word: convert what is typed so far and keep typing in the new layout.
+            guard let to = detector.pickTarget(buffer, from: from, layouts: layouts) else { return }
             let typed = from.text(buffer)
             replace(deleteCount: typed.count, insert: to.text(buffer))
             layouts.select(to)
@@ -268,13 +283,13 @@ final class Engine {
         }
         if let w = lastWord {
             let src = w.layout
-            guard let dst = layouts.other(src) else { return }
+            guard let dst = detector.pickTarget(w.strokes, from: src, layouts: layouts) else { return }
             let typed = src.text(w.strokes)
             let out = dst.text(w.strokes)
             replace(deleteCount: typed.count + 1, insert: out + " ")
             layouts.select(dst)
             store.play(store.switchSound)
-            let key = Detector.key(src.lang, typed)
+            let key = Detector.learnAlwaysKey(src, typed, dst, layouts)
             store.learnAlways(key)
             lastWord = nil
             lastAction = Action(deleteCount: out.count + 1, restoreText: typed + " ", restoreLayout: src,
@@ -282,31 +297,68 @@ final class Engine {
             onConvert?()
             return
         }
-        // Nothing to convert: just switch layout.
+        // Nothing to convert: just switch to the next layout.
+        guard let to = layouts.others(from).first else { return }
         layouts.select(to)
         onConvert?()
     }
 
-    /// ⌥⇧: convert the selected text via the clipboard, then restore the clipboard.
+    /// ⌥⇧: rewrite the selected text for the next enabled layout via the clipboard, then
+    /// restore the clipboard. Pressed again right away (nothing typed or clicked since), it
+    /// takes its own result on to the next layout, and so on in a circle.
     func convertSelection() {
         let pb = NSPasteboard.general
         let saved = Engine.save(pb)
+        let list = layouts.every
+        let current = layouts.currentAny().flatMap { cur in list.firstIndex { $0 === cur } }
+        let now = ProcessInfo.processInfo.systemUptime
+        var again = cycle
+        if let c = again, !(c.events == events && now - c.at < 5 && c.text.count <= 2000) { again = nil }
+        cycle = nil
+        if let c = again {
+            // Select our previous result again (the caret is right after it) and replace it
+            // only if it is still exactly there.
+            for _ in 0..<c.text.count { postKey(123, flags: .maskShift) } // ⇧←
+            copySelection(pb) { got in
+                guard got == c.text, let from = list.firstIndex(where: { $0.id == c.layoutID }),
+                      let r = Detector.cycleText(c.text, list: list, current: current, from: from) else {
+                    self.postKey(124) // → drops the selection
+                    Engine.restore(pb, saved)
+                    return
+                }
+                self.paste(r.0, layout: list[r.1], pb: pb, saved: saved)
+            }
+            return
+        }
+        copySelection(pb) { got in
+            guard let s = got, !s.isEmpty,
+                  let r = Detector.cycleText(s, list: list, current: current, from: nil) else {
+                Engine.restore(pb, saved)
+                return
+            }
+            self.paste(r.0, layout: list[r.1], pb: pb, saved: saved)
+        }
+    }
+
+    /// ⌘C, then the copied text (nil if nothing was copied). Copying also waits until the
+    /// program has handled the keys sent before.
+    private func copySelection(_ pb: NSPasteboard, then done: @escaping (String?) -> Void) {
         let before = pb.changeCount
         postKey(8, flags: .maskCommand) // ⌘C
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            guard pb.changeCount != before, let s = pb.string(forType: .string), !s.isEmpty,
-                  let (out, target) = Detector.convertText(s, layouts: self.layouts) else {
-                if pb.changeCount != before { Engine.restore(pb, saved) }
-                return
-            }
-            pb.clearContents()
-            pb.setString(out, forType: .string)
-            self.postKey(9, flags: .maskCommand) // ⌘V
-            self.layouts.select(target)
-            self.resetAll()
-            self.onConvert?()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Engine.restore(pb, saved) }
+            done(pb.changeCount != before ? pb.string(forType: .string)?.replacingOccurrences(of: "\r\n", with: "\n") : nil)
         }
+    }
+
+    private func paste(_ out: String, layout: Layout, pb: NSPasteboard, saved: [[NSPasteboard.PasteboardType: Data]]) {
+        pb.clearContents()
+        pb.setString(out, forType: .string)
+        postKey(9, flags: .maskCommand) // ⌘V
+        layouts.select(layout)
+        resetAll()
+        cycle = (out, layout.id, events, ProcessInfo.processInfo.systemUptime)
+        onConvert?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Engine.restore(pb, saved) }
     }
 
     // MARK: Synthetic input

@@ -45,7 +45,7 @@ struct GeneralTab: View {
             }
             Section("Клавиши") {
                 LabeledContent("⇧⇧", value: "отменить замену / перевести последнее слово")
-                LabeledContent("⌥⇧", value: "перевести выделенный текст")
+                LabeledContent("⌥⇧", value: "перевести выделенное (ещё раз — следующая раскладка)")
             }
             Section("Обучение") {
                 Text("⇧⇧ после замены — слово запоминается и больше не меняется. Стёрли замену и набрали слово заново — тоже запоминается. ⇧⇧ по слову без замены — в следующий раз оно переключится само.")
@@ -185,9 +185,13 @@ struct WordsTab: View {
         case "fix": return Entry(id: "n" + key, word: word, detail: "не исправлять опечатку", kind: .noFix)
         case "yo": return Entry(id: "n" + key, word: word, detail: "не ставить ё", kind: .noYo)
         default:
-            let from = prefix == "ru" ? layouts.ru : layouts.en
+            // "en", or "en>de" with the language to convert to.
+            let codes = prefix.split(separator: ">", maxSplits: 1).map(String.init)
             var conv = ""
-            if let from, let to = layouts.other(from), let st = from.strokes(for: word) { conv = to.text(st) }
+            if let from = layouts.find(codes.first ?? "en") {
+                let to = codes.count > 1 ? layouts.find(codes[1]) : Detector.plainTarget(from, layouts)
+                if let to, let st = from.strokes(for: word) { conv = to.text(st) }
+            }
             return Entry(id: (always ? "a" : "n") + key, word: word,
                          detail: always ? "всегда → \(conv)" : "не переключать (\(conv))",
                          kind: always ? .always : .never)

@@ -3,6 +3,7 @@
 # Builds Raskladka.app and installs it to ~/Applications.
 #   ./build.sh            build + install
 #   ./build.sh --test     build + run the self-test only
+#   ./build.sh --release  universal build (Apple silicon + Intel) zipped to build/Raskladka-macos.zip
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -15,9 +16,16 @@ cp vendor/eyo/safe.txt "$APP/Contents/Resources/yo-safe.txt"
 cp vendor/eyo/LICENSE "$APP/Contents/Resources/yo-LICENSE.txt"
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 
-swiftc -O -swift-version 5 Sources/*.swift \
-  -framework Cocoa -framework Carbon -framework ServiceManagement -framework SwiftUI \
-  -o "$APP/Contents/MacOS/Raskladka"
+SWIFT=(swiftc -O -swift-version 5 Sources/*.swift
+  -framework Cocoa -framework Carbon -framework ServiceManagement -framework SwiftUI)
+if [[ "${1:-}" == "--release" ]]; then
+  "${SWIFT[@]}" -target arm64-apple-macos13 -o build/Raskladka-arm64
+  "${SWIFT[@]}" -target x86_64-apple-macos13 -o build/Raskladka-x86_64
+  lipo -create build/Raskladka-arm64 build/Raskladka-x86_64 -output "$APP/Contents/MacOS/Raskladka"
+  rm build/Raskladka-arm64 build/Raskladka-x86_64
+else
+  "${SWIFT[@]}" -o "$APP/Contents/MacOS/Raskladka"
+fi
 
 # Sign with a real identity if one exists (keeps the Accessibility grant across
 # rebuilds); otherwise ad-hoc (the grant must be renewed after each rebuild).
@@ -28,6 +36,13 @@ echo "Signed with: ${IDENTITY:-ad-hoc}"
 if [[ "${1:-}" == "--test" ]]; then
   "$APP/Contents/MacOS/Raskladka" --selftest
   exit $?
+fi
+
+if [[ "${1:-}" == "--release" ]]; then
+  rm -f build/Raskladka-macos.zip
+  ditto -c -k --keepParent "$APP" build/Raskladka-macos.zip
+  echo "Packed: build/Raskladka-macos.zip"
+  exit 0
 fi
 
 mkdir -p ~/Applications

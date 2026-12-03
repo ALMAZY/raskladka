@@ -91,24 +91,47 @@ func splitCore(_ s: String) -> (String, String, String) {
 }
 
 /// Decides whether a finished word was typed in the wrong layout, or has a typo.
+/// Works with every language the macOS spell checker has.
 final class Detector {
     private let sc = NSSpellChecker.shared
     let store: Store
+    /// Languages of the spell checker: "en", "en_GB", "ru", "de"...
+    private let available: Set<String>
 
     init(store: Store) {
         self.store = store
+        available = Set(NSSpellChecker.shared.availableLanguages.map { Layouts.langCode($0) })
         _ = isWord("warmup", lang: "en")
         _ = isWord("прогрев", lang: "ru")
     }
+
+    /// True if the spell checker has `lang`. Without it a language takes no part in the
+    /// automatic changes: its words are never checked, so they are never changed.
+    func knows(_ lang: String) -> Bool { available.contains(lang) }
 
     static func key(_ lang: String, _ typed: String) -> String { lang + ":" + typed.lowercased() }
 
     private static func isLetter(_ u: Unicode.Scalar) -> Bool { CharacterSet.letters.contains(u) }
 
     static func inScript(_ u: Unicode.Scalar, _ lang: String) -> Bool {
+        let v = u.value
         switch lang {
-        case "ru": return (0x0400...0x04FF).contains(u.value)
-        default: return (0x41...0x5A).contains(u.value) || (0x61...0x7A).contains(u.value)
+        case "en":
+            return (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v)
+        case "ru", "uk", "be", "bg", "sr", "mk", "kk", "ky", "tg", "mn", "tt", "ba", "cv", "ce", "os":
+            return (0x0400...0x052F).contains(v)
+        case "el":
+            return (0x0370...0x03FF).contains(v) || (0x1F00...0x1FFF).contains(v)
+        case "hy":
+            return (0x0530...0x058F).contains(v)
+        case "ka":
+            return (0x10A0...0x10FF).contains(v) || (0x1C90...0x1CBF).contains(v)
+        case "he", "yi":
+            return (0x0590...0x05FF).contains(v)
+        case "ar", "fa", "ur", "ps", "ug", "sd":
+            return (0x0600...0x06FF).contains(v)
+        default: // Latin
+            return isLetter(u) && ((0x41...0x5A).contains(v) || (0x61...0x7A).contains(v) || (0xC0...0x24F).contains(v))
         }
     }
 
@@ -116,6 +139,21 @@ final class Detector {
         sc.checkSpelling(of: w, startingAt: 0, language: lang, wrap: false,
                          inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
     }
+
+    /// Two-letter strings count as words only if they are listed here. Spell checkers
+    /// accept many two-letter abbreviations ("кг", "ул", "hr", "cd"), and they collide with
+    /// common abbreviations of the other language: "ок" would become "jr", "РК" "HR", "KZ" "ЛЯ".
+    static let shortEN: Set<String> = [
+        "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "id", "if", "in", "is", "it", "jr", "me", "my",
+        "no", "of", "oh", "ok", "on", "or", "so", "to", "up", "us", "vs", "we",
+    ]
+    static let shortRU: Set<String> = [
+        "аж", "ай", "ах", "бы", "во", "вы", "да", "до", "ее", "её", "ей", "же", "за", "из", "им", "их", "ко", "ли",
+        "мы", "на", "не", "ни", "но", "ну", "об", "ой", "ок", "он", "от", "ох", "по", "со", "та", "те", "то", "ту",
+        "ты", "уж", "ух", "эй", "эх",
+    ]
+    /// Abbreviations whose other-layout reading is a rare word ("ceo" -> "сущ"): they stay.
+    static let extraWords: Set<String> = ["afk", "ceo", "cfg"]
 
     /// True if `s` (with punctuation trimmed from both ends) is a real word in `lang`.
     /// Checked in lower case, because the spell checker accepts short capitalised
@@ -137,26 +175,30 @@ final class Detector {
         core.append(contentsOf: scalars)
         let word = String(core)
         let lower = word.lowercased()
+        if scalars.count == 2 {
+            switch lang {
+            case "en": return Detector.shortEN.contains(lower)
+            case "ru": return Detector.shortRU.contains(lower)
+            // No list for this language: a two-letter word stays where it was typed (the
+            // spell checker decides), but nothing is ever changed into one.
+            default: return !allowNames && spell(lower, lang)
+            }
+        }
+        if Detector.extraWords.contains(lower) { return true }
         if spell(lower, lang) { return true }
         return allowNames && word != lower && word.count >= 5 && spell(word, lang)
     }
 
-    /// Returns the replacement text if the word should be converted, nil to leave it alone.
-    func decide(_ strokes: [Stroke], from: Layout, to: Layout) -> String? {
-        let typed = from.text(strokes)
-        let key = Detector.key(from.lang, typed)
-        if store.never.contains(key) { return nil }
-        if store.always.contains(key) { return to.text(strokes) }
-        guard strokes.count >= 2 else { return nil }
-        if typed.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) { return nil }
-        if isWord(typed, lang: from.lang) { return nil }
-
-        // Try the whole word, then peel trailing keys that are punctuation in the
-        // current layout ("ghbdtn," -> "привет,").
+    /// The text typed with `strokes` in `to`, if it is a word there and looks different from
+    /// what was typed in `from`. Tries the whole word, then peels trailing keys that are
+    /// punctuation in `from` ("ghbdtn," -> "привет,").
+    private func wordIn(_ strokes: [Stroke], from: Layout, to: Layout) -> String? {
         var cut = strokes.count
         while cut >= 2 {
             let alt = to.text(strokes[0..<cut])
-            if isWord(alt, lang: to.lang, allowNames: true) {
+            // Layouts that agree on these keys (English and German without y, z or
+            // umlauts) would change nothing but the layout: leave those alone.
+            if alt != from.text(strokes[0..<cut]), isWord(alt, lang: to.lang, allowNames: true) {
                 return alt + from.text(strokes[cut...])
             }
             let last = from.char(strokes[cut - 1])
@@ -166,10 +208,63 @@ final class Detector {
         return nil
     }
 
+    // MARK: Learned words
+
+    /// "Always convert" key with the language to convert to: "en>de:ghbdtn".
+    static func alwaysKey(_ from: String, _ typed: String, _ to: String) -> String {
+        from + ">" + to + ":" + typed.lowercased()
+    }
+
+    /// Where a key without a target ("en:ghbdtn", as all keys were with two languages) goes:
+    /// English and Russian to each other, other languages to the next layout.
+    static func plainTarget(_ from: Layout, _ layouts: Layouts) -> Layout? {
+        let others = layouts.others(from)
+        let pair: String? = from.lang == "en" ? "ru" : from.lang == "ru" ? "en" : nil
+        return others.first { $0.lang == pair } ?? others.first
+    }
+
+    /// The key to learn "always convert `typed` from `from` to `to`": the plain key when that
+    /// is where a plain key goes anyway (so English and Russian keep the old format).
+    static func learnAlwaysKey(_ from: Layout, _ typed: String, _ to: Layout, _ layouts: Layouts) -> String {
+        plainTarget(from, layouts) === to ? key(from.lang, typed) : alwaysKey(from.lang, typed, to.lang)
+    }
+
+    /// The layout a learned "always convert" word goes to, if it is learned.
+    func alwaysTarget(_ from: Layout, _ typed: String, _ layouts: Layouts) -> Layout? {
+        if let to = layouts.others(from).first(where: { store.always.contains(Detector.alwaysKey(from.lang, typed, $0.lang)) }) {
+            return to
+        }
+        return store.always.contains(Detector.key(from.lang, typed)) ? Detector.plainTarget(from, layouts) : nil
+    }
+
+    // MARK: Decisions
+
+    /// Returns the replacement text and its layout if the word should be converted, nil to
+    /// leave it alone. The other layouts are tried in the system's order; only languages
+    /// the spell checker has take part.
+    func decide(_ strokes: [Stroke], from: Layout, layouts: Layouts) -> (String, Layout)? {
+        let typed = from.text(strokes)
+        if store.never.contains(Detector.key(from.lang, typed)) { return nil }
+        if let to = alwaysTarget(from, typed, layouts) { return (to.text(strokes), to) }
+        guard strokes.count >= 2, knows(from.lang) else { return nil }
+        if typed.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) { return nil }
+        if isWord(typed, lang: from.lang) { return nil }
+        for to in layouts.others(from) where knows(to.lang) {
+            if let t = wordIn(strokes, from: from, to: to) { return (t, to) }
+        }
+        return nil
+    }
+
+    /// Where ⇧⇧ sends a word: the first other layout in which it is a word, else the next layout.
+    func pickTarget(_ strokes: [Stroke], from: Layout, layouts: Layouts) -> Layout? {
+        let others = layouts.others(from)
+        return others.first { knows($0.lang) && wordIn(strokes, from: from, to: $0) != nil } ?? others.first
+    }
+
     /// Typo fix by the macOS autocorrection ("превет" -> "привет"), nil if none.
     func typoFix(_ text: String, lang: String) -> String? {
         let (pre, core, post) = splitCore(text)
-        guard core.count >= 4, core.count <= 30,
+        guard core.count >= 4, core.count <= 30, knows(lang),
               core.unicodeScalars.allSatisfy({ Detector.inScript($0, lang) }),
               !store.never.contains("fix:" + core.lowercased()),
               !isWord(core, lang: lang, allowNames: true) else { return nil }
@@ -180,20 +275,50 @@ final class Detector {
         return pre + c + post
     }
 
-    /// Converts a selected text to the other layout. Direction follows the script
-    /// that dominates the text. Returns the new text and the target layout.
-    static func convertText(_ s: String, layouts: Layouts) -> (String, Layout)? {
-        guard let en = layouts.en, let ru = layouts.ru else { return nil }
-        var cyr = 0, lat = 0
-        for u in s.unicodeScalars {
-            if inScript(u, "ru") { cyr += 1 } else if inScript(u, "en") { lat += 1 }
-        }
-        guard cyr + lat > 0 else { return nil }
-        let (src, dst) = cyr > lat ? (ru, en) : (en, ru)
+    // MARK: Selection hotkey
+
+    /// `s` retyped with the same keys in `dst`. Whitespace, characters `src` lacks and keys
+    /// `dst` lacks stay as they are.
+    static func retype(_ s: String, from src: Layout, to dst: Layout) -> String {
         var out = ""
         for c in s {
-            if let st = src.reverse[c] { out += dst.char(st) } else { out.append(c) }
+            if !c.isWhitespace, let st = src.reverse[c] {
+                let t = dst.char(st)
+                out += t.isEmpty ? String(c) : t
+            } else {
+                out.append(c)
+            }
         }
-        return (out, dst)
+        return out
+    }
+
+    /// The selection hotkey with any number of layouts: `s` rewritten for the next layout of
+    /// `list` (the enabled layouts, in the system's order), so pressing the hotkey again cycles.
+    /// `from` is the layout `s` is in when it is known (our own previous result). Otherwise it is
+    /// the layout that types most of the letters of `s`, preferring `current`, then list order.
+    /// Layouts that would leave the text unchanged are skipped. Returns the text and its index.
+    static func cycleText(_ s: String, list: [Layout], current: Int?, from: Int?) -> (String, Int)? {
+        let n = list.count
+        guard n >= 2 else { return nil }
+        var src: Int
+        if let from, from < n {
+            src = from
+        } else {
+            let letters = s.filter { $0.isLetter }
+            let score = { (l: Layout) in letters.filter { l.reverse[$0] != nil }.count }
+            let scores = list.map(score)
+            guard let best = scores.max(), best > 0 else { return nil }
+            if let current, current < n, scores[current] == best {
+                src = current
+            } else {
+                src = scores.firstIndex(of: best)!
+            }
+        }
+        for k in 1..<n {
+            let i = (src + k) % n
+            let out = retype(s, from: list[src], to: list[i])
+            if out != s { return (out, i) }
+        }
+        return nil
     }
 }

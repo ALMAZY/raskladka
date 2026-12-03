@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Windows and Linux builds of the Rust port (cross/): core tests on both systems,
-# release binaries as artifacts. Keyboard hooks need a real desktop and are not tested here.
-# A pushed version tag (v0.2.0) also publishes a GitHub Release with both builds attached.
+# release binaries as artifacts. The macOS app (Sources/): build and self-test.
+# Keyboard hooks need a real desktop and are not tested here.
+# A pushed version tag (v0.2.0) also publishes a GitHub Release with all three builds attached.
 name: cross
 
 on:
@@ -71,9 +72,26 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Self-test (layout detection, short words, languages, selection cycle, ё)
+        run: ./build.sh --test
+
+      - name: Universal build
+        run: ./build.sh --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raskladka-macos
+          path: build/Raskladka-macos.zip
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -87,6 +105,7 @@ jobs:
           mkdir release
           cp artifacts/raskladka-windows-x86_64/raskladka.exe release/raskladka-windows-x86_64.exe
           cp artifacts/raskladka-linux-x86_64/raskladka-linux-x86_64.tar.gz release/
+          cp artifacts/raskladka-macos/Raskladka-macos.zip release/
           ls -l release
 
       - name: Publish release
