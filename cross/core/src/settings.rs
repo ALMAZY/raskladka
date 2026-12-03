@@ -190,11 +190,14 @@ pub fn word_entries(s: &Settings, layouts: &crate::layout::Layouts) -> Vec<WordE
             "fix" => (WordKind::NoFix, "не исправлять опечатку".to_string()),
             "yo" => (WordKind::NoYo, "не ставить ё".to_string()),
             _ => {
-                let from = if prefix == "ru" { Lang::Ru } else { Lang::En };
+                // "en", or "en>de" with the language to convert to.
+                let (from, to) = prefix.split_once('>').unwrap_or((prefix, ""));
+                let from = Lang::new(from).unwrap_or(Lang::En);
+                let to = Lang::new(to).or_else(|| crate::detector::plain_target(layouts, from));
                 let conv = layouts
-                    .get(from)
-                    .strokes_for(word)
-                    .map(|st| layouts.get(from.other()).text(&st))
+                    .find(from)
+                    .zip(to.and_then(|t| layouts.find(t)))
+                    .and_then(|(src, dst)| src.strokes_for(word).map(|st| dst.text(&st)))
                     .unwrap_or_default();
                 if always {
                     (WordKind::Always, format!("всегда → {conv}"))

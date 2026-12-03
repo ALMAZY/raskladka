@@ -108,12 +108,14 @@ fn on_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     }
     let extended = kb.flags & LLKHF_EXTENDED != 0;
 
+    // Paused: keep track of the modifiers, change nothing.
+    let paused = s.paused.load(Ordering::Relaxed);
     let mut held = HELD.with(Cell::get);
     let before = held.mods();
     if held.set(vk, extended, down).is_some() {
         HELD.with(|h| h.set(held));
         let mods = held.mods();
-        if mods != before {
+        if mods != before && !paused {
             let mut e = s.engine();
             let ctx = s.ctx(&mut e);
             let r = e.modifiers(&ctx, mods);
@@ -123,7 +125,7 @@ fn on_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         }
         return false;
     }
-    if !down {
+    if !down || paused {
         return false;
     }
     s.events.fetch_add(1, Ordering::Relaxed);

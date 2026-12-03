@@ -13,7 +13,7 @@ fn main() {
     let st = Settings::default();
     let t = Instant::now();
     for _ in 0..100 {
-        detector::decide(&sp, &st, &ls, &ls.en.strokes_for("ghbdtn,").unwrap(), Lang::En);
+        detector::decide(&sp, &st, &ls, &ls.get(Lang::En).strokes_for("ghbdtn,").unwrap(), Lang::En);
     }
     println!("decide x100: {:?}", t.elapsed());
     for (w, l) in [("превет", Lang::Ru), ("сабака", Lang::Ru), ("recieve", Lang::En), ("Kipsala", Lang::En)] {

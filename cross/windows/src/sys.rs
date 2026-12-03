@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Globalization::LCIDToLocaleName;
 use windows_sys::Win32::Media::Audio::*;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::System::DataExchange::*;
@@ -105,30 +106,32 @@ pub fn ctrl_combo(vk: u16) {
 
 // ---------- Layouts ----------
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Hkls {
-    pub en: isize,
-    pub ru: isize,
-}
+/// The layout (HKL) Raskladka uses for each language.
+#[derive(Clone, Debug, Default)]
+pub struct Hkls(Vec<(Lang, isize)>);
 
 impl Hkls {
     pub fn get(&self, l: Lang) -> isize {
-        match l {
-            Lang::En => self.en,
-            Lang::Ru => self.ru,
-        }
+        self.0.iter().find(|(x, _)| *x == l).map_or(0, |(_, h)| *h)
     }
     pub fn lang_of(&self, hkl: isize) -> Option<Lang> {
         if hkl == 0 {
-            None
-        } else if hkl == self.en {
-            Some(Lang::En)
-        } else if hkl == self.ru {
-            Some(Lang::Ru)
-        } else {
-            None
+            return None;
         }
+        self.0.iter().find(|(_, h)| *h == hkl).map(|(l, _)| *l)
     }
+}
+
+/// Language and locale name ("de-DE") of a layout.
+fn locale_of(hkl: isize) -> Option<(Lang, String)> {
+    let mut buf = [0u16; 85];
+    let n = unsafe { LCIDToLocaleName((hkl as usize & 0xFFFF) as u32, buf.as_mut_ptr(), buf.len() as i32, 0) };
+    if n <= 1 {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&buf[..n as usize - 1]);
+    let lang = Lang::new(name.split('-').next()?)?;
+    Some((lang, name))
 }
 
 pub fn layout_list() -> Vec<isize> {
@@ -139,10 +142,6 @@ pub fn layout_list() -> Vec<isize> {
         v.truncate(n.max(0) as usize);
         v.into_iter().map(|h| h as isize).collect()
     }
-}
-
-fn primary_lang(hkl: isize) -> u16 {
-    (hkl as usize & 0x3FF) as u16
 }
 
 fn to_unicode(vk: u32, scan: u32, shift: bool, hkl: isize) -> String {
@@ -178,7 +177,7 @@ fn table_from_hkl(hkl: isize, lang: Lang) -> Layout {
 pub fn all_layouts() -> Vec<(isize, Layout)> {
     layout_list()
         .into_iter()
-        .map(|h| (h, table_from_hkl(h, if primary_lang(h) == 0x19 { Lang::Ru } else { Lang::En })))
+        .map(|h| (h, table_from_hkl(h, locale_of(h).map_or(Lang::En, |(l, _)| l))))
         .collect()
 }
 
@@ -196,17 +195,27 @@ fn layout_from_hkl(hkl: isize, lang: Lang) -> Layout {
     }
 }
 
-/// Finds the first English and the first Russian layout in the user's list.
-pub fn read_layouts() -> (Option<Layouts>, Hkls) {
-    let list = layout_list();
-    let en = list.iter().copied().find(|h| primary_lang(*h) == 0x09);
-    let ru = list.iter().copied().find(|h| primary_lang(*h) == 0x19);
-    match (en, ru) {
-        (Some(en), Some(ru)) => {
-            (Some(Layouts { en: layout_from_hkl(en, Lang::En), ru: layout_from_hkl(ru, Lang::Ru) }), Hkls { en, ru })
+/// The user's layouts, the first of each language, with the locale names of their
+/// languages (for the spell checkers). Layouts need two languages to be of use.
+pub fn read_layouts() -> (Option<Layouts>, Hkls, Vec<(Lang, String)>) {
+    let mut layouts = Vec::new();
+    let mut hkls = Vec::new();
+    let mut locales = Vec::new();
+    for hkl in layout_list() {
+        let Some((lang, locale)) = locale_of(hkl) else { continue };
+        if hkls.iter().any(|(l, _)| *l == lang) {
+            continue;
         }
-        _ => (None, Hkls { en: en.unwrap_or(0), ru: ru.unwrap_or(0) }),
+        let layout = if lang == Lang::En || lang == Lang::Ru { layout_from_hkl(hkl, lang) } else { table_from_hkl(hkl, lang) };
+        // A table without the letters of its language is not something we can retype.
+        if layout.letter_count() < 20 {
+            continue;
+        }
+        hkls.push((lang, hkl));
+        locales.push((lang, locale));
+        layouts.push(layout);
     }
+    (Layouts::new(layouts), Hkls(hkls), locales)
 }
 
 pub fn foreground() -> (isize, u32, u32) {

@@ -27,6 +27,7 @@ const CMD_YO: usize = 3;
 const CMD_MODE: usize = 10; // + index in AppMode::ALL
 const CMD_SETTINGS: usize = 20;
 const CMD_QUIT: usize = 21;
+const CMD_PAUSE: usize = 22;
 
 // Settings window controls.
 const ID_STATUS: i32 = 100;
@@ -118,7 +119,7 @@ fn icon_state() -> (Option<Lang>, IconState) {
     let app = LAST_APP.with(|a| a.borrow().clone());
     let state = if !s.hook_ok.load(Ordering::Relaxed) || e.layouts.is_none() {
         IconState::Error
-    } else if !e.settings.enabled || e.settings.mode(app.as_deref()) != AppMode::Full {
+    } else if s.paused.load(Ordering::Relaxed) || !e.settings.enabled || e.settings.mode(app.as_deref()) != AppMode::Full {
         IconState::Paused
     } else {
         IconState::Active
@@ -149,6 +150,7 @@ fn update_tray(add: bool) {
     nid.hIcon = icon;
     let tip = match (state, lang) {
         (IconState::Error, _) => "Raskladka — нужна помощь (откройте меню)".to_string(),
+        (_, Some(l)) if shared().paused.load(Ordering::Relaxed) => format!("Raskladka — {} (пауза)", l.code().to_uppercase()),
         (_, Some(l)) => format!("Raskladka — {}", l.code().to_uppercase()),
         (_, None) => "Raskladka".to_string(),
     };
@@ -196,7 +198,12 @@ fn show_menu(hwnd: HWND) {
             append(m, MF_SEPARATOR, 0, "");
         }
         if !ready {
-            append(m, MF_GRAYED, 0, "Добавьте раскладки English и Russian");
+            append(m, MF_GRAYED, 0, "Добавьте вторую раскладку");
+            append(m, MF_SEPARATOR, 0, "");
+        }
+        let paused = s.paused.load(Ordering::Relaxed);
+        if paused {
+            append(m, MF_GRAYED, 0, "На паузе: ничего не меняется");
             append(m, MF_SEPARATOR, 0, "");
         }
         append(m, MF_STRING | check(enabled), CMD_ENABLED, "Автопереключение");
@@ -215,6 +222,7 @@ fn show_menu(hwnd: HWND) {
         append(m, MF_GRAYED, 0, &hotkey_label(hotkey));
         append(m, MF_SEPARATOR, 0, "");
         append(m, MF_STRING, CMD_SETTINGS, "Настройки…");
+        append(m, MF_STRING, CMD_PAUSE, if paused { "Продолжить" } else { "Пауза" });
         append(m, MF_STRING, CMD_QUIT, "Выйти");
 
         let mut pt = POINT { x: 0, y: 0 };
@@ -250,6 +258,7 @@ fn on_menu(cmd: usize, app: Option<&str>) {
             }
         }
         CMD_SETTINGS => open_settings(),
+        CMD_PAUSE => s.set_paused(!s.paused.load(Ordering::Relaxed)),
         CMD_QUIT => unsafe {
             let nid = tray_data();
             Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -409,8 +418,20 @@ fn status_text() -> String {
         "Перехват клавиатуры НЕ запустился. Перезапустите Raskladka.".to_string()
     }];
     match &e.layouts {
-        Some(l) => lines.push(format!("Раскладки: English ({}) ↔ Russian ({}). Словарь ё: {} форм.", l.en.id, l.ru.id, e.yo.len())),
-        None => lines.push("Раскладки: добавьте English и Russian в Параметры → Время и язык → Язык.".into()),
+        Some(l) => {
+            let many = l.iter().count() > 2;
+            let names: Vec<String> = l
+                .iter()
+                .map(|x| if many { x.lang.code().to_uppercase() } else { format!("{} ({})", x.lang.code().to_uppercase(), x.id) })
+                .collect();
+            let no_dict: Vec<String> = match &e.speller {
+                Some(sp) => l.langs().filter(|x| !sp.has(*x)).map(|x| x.code().to_uppercase()).collect(),
+                None => Vec::new(),
+            };
+            let no_dict = if no_dict.is_empty() { String::new() } else { format!(" Без словаря: {}.", no_dict.join(", ")) };
+            lines.push(format!("Раскладки: {}.{no_dict} Словарь ё: {} форм.", names.join(", "), e.yo.len()));
+        }
+        None => lines.push("Раскладки: нужны хотя бы две, добавьте в Параметры → Время и язык → Язык.".into()),
     }
     if e.speller.is_none() {
         lines.push("Словари загружаются…".into());

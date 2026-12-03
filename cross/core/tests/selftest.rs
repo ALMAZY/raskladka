@@ -2,12 +2,17 @@
 //! The same cases as the macOS self-test (`SelfTest` in Sources/main.swift),
 //! plus engine flows: ⇧⇧ undo, ⇧⇧ convert, learning by retyping, the selection hotkey.
 
-use raskladka_core::detector::{convert_text, cycle_text, decide, typo_fix, word_key};
+use raskladka_core::detector::{convert_text, cycle_text, decide, learn_always_key, pick_target, typo_fix, word_key, Spellers};
 use raskladka_core::engine::{Action, Ctx, Engine, KeyPress, Mods, Sound};
 use raskladka_core::layout::{keys, Lang, Layout, Layouts, US};
 use raskladka_core::settings::{AppMode, SelectionHotkey, Settings};
 use raskladka_core::{Hunspell, Speller, Yo};
 use std::sync::{Arc, OnceLock};
+
+#[allow(non_upper_case_globals)]
+const En: Lang = Lang::En;
+#[allow(non_upper_case_globals)]
+const Ru: Lang = Lang::Ru;
 
 fn speller() -> Arc<Hunspell> {
     static S: OnceLock<Arc<Hunspell>> = OnceLock::new();
@@ -36,7 +41,6 @@ fn layout_detection() {
     let sp = speller();
     let ls = layouts();
     let st = Settings::default();
-    use Lang::{En, Ru};
     let cases: &[(&str, Lang, Option<&str>)] = &[
         ("ghbdtn", En, Some("привет")), ("Ghbdtn", En, Some("Привет")), ("yt", En, Some("не")), ("rfr", En, Some("как")),
         ("lf", En, Some("да")), ("ghbdtn,", En, Some("привет,")), ("'nj", En, Some("это")), ("cgfcb,j", En, Some("спасибо")),
@@ -49,7 +53,7 @@ fn layout_detection() {
     let mut failed = vec![];
     for (text, lang, expected) in cases {
         let strokes = ls.get(*lang).strokes_for(text).unwrap_or_else(|| panic!("{text} not typeable"));
-        check(&mut failed, &format!("{text} [{}]", lang.code()), decide(sp.as_ref(), &st, &ls, &strokes, *lang), *expected);
+        check(&mut failed, &format!("{text} [{}]", lang.code()), decide(sp.as_ref(), &st, &ls, &strokes, *lang).map(|r| r.0), *expected);
     }
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
@@ -60,7 +64,6 @@ fn short_words_and_abbreviations() {
     let sp = speller();
     let ls = layouts();
     let st = Settings::default();
-    use Lang::{En, Ru};
     let cases: &[(&str, Lang, Option<&str>)] = &[
         // Left alone: Hunspell knows "jr", "hr", "ha", "ля", "кг", "св", "сущ"...
         ("ок", Ru, None), ("ОК", Ru, None), ("Ок,", Ru, None), ("РК", Ru, None), ("РФ", Ru, None),
@@ -77,7 +80,7 @@ fn short_words_and_abbreviations() {
     let mut failed = vec![];
     for (text, lang, expected) in cases {
         let strokes = ls.get(*lang).strokes_for(text).unwrap_or_else(|| panic!("{text} not typeable"));
-        check(&mut failed, &format!("{text} [{}]", lang.code()), decide(sp.as_ref(), &st, &ls, &strokes, *lang), *expected);
+        check(&mut failed, &format!("{text} [{}]", lang.code()), decide(sp.as_ref(), &st, &ls, &strokes, *lang).map(|r| r.0), *expected);
     }
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
@@ -89,11 +92,11 @@ fn learned_words() {
     let mut st = Settings::default();
     let mut failed = vec![];
     st.learn_never(&word_key(Lang::En, "ghbdtn"));
-    let s = ls.en.strokes_for("ghbdtn").unwrap();
-    check(&mut failed, "learned never: ghbdtn", decide(sp.as_ref(), &st, &ls, &s, Lang::En), None);
+    let s = ls.get(Lang::En).strokes_for("ghbdtn").unwrap();
+    check(&mut failed, "learned never: ghbdtn", decide(sp.as_ref(), &st, &ls, &s, Lang::En).map(|r| r.0), None);
     st.learn_always(&word_key(Lang::En, "zzxx"));
-    let s = ls.en.strokes_for("zzxx").unwrap();
-    check(&mut failed, "learned always: zzxx", decide(sp.as_ref(), &st, &ls, &s, Lang::En), Some("яячч"));
+    let s = ls.get(Lang::En).strokes_for("zzxx").unwrap();
+    check(&mut failed, "learned always: zzxx", decide(sp.as_ref(), &st, &ls, &s, Lang::En).map(|r| r.0), Some("яячч"));
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
@@ -128,7 +131,87 @@ fn test_layouts() -> Vec<Layout> {
         (44, "ζ"), (45, "χ"), (46, "ψ"), (47, "ω"), (48, "β"), (49, "ν"), (50, "μ"),
     ];
     let el: Vec<(u16, String, String)> = greek_letters.iter().map(|&(k, c)| (k, c.to_string(), c.to_uppercase())).collect();
-    vec![Layout::us(), Layout::ru(), Layout::new(Lang::En, "de", de), Layout::new(Lang::En, "el", el)]
+    let (de_lang, el_lang) = (Lang::new("de").unwrap(), Lang::new("el").unwrap());
+    vec![Layout::us(), Layout::ru(), Layout::new(de_lang, "de", de), Layout::new(el_lang, "el", el)]
+}
+
+/// A tiny German "dictionary" standing in for the system spell checker.
+struct GermanWords;
+
+impl Speller for GermanWords {
+    fn check(&self, word: &str, _: Lang) -> bool {
+        ["zeit", "hallo", "zu", "über", "schön", "jetzt"].contains(&word.to_lowercase().as_str())
+    }
+    fn suggest(&self, _: &str, _: Lang) -> Vec<String> {
+        Vec::new()
+    }
+    fn has(&self, lang: Lang) -> bool {
+        lang.code() == "de"
+    }
+}
+
+#[test]
+fn many_languages() {
+    let de = Lang::new("de").unwrap();
+    let el = Lang::new("el").unwrap();
+    assert_eq!(Lang::new("DE"), Some(de));
+    assert_eq!(de.code(), "de");
+    assert_eq!(Lang::new("x"), None);
+    assert!(de.in_script('ä') && el.in_script('α') && Lang::new("kk").unwrap().in_script('қ'));
+    assert!(!Lang::En.in_script('ä') && !de.in_script('я'));
+
+    let t = test_layouts();
+    let ls = Layouts::new([t[0].clone(), t[1].clone(), t[2].clone(), t[3].clone()]).unwrap();
+    assert_eq!(ls.others(Lang::En), vec![Lang::Ru, de, el]);
+    assert_eq!(ls.others(de), vec![el, Lang::En, Lang::Ru]);
+    assert!(Layouts::new([Layout::us(), Layout::us()]).is_none(), "one language is not enough");
+
+    let hunspell: Arc<dyn Speller> = speller();
+    let sp = Spellers(vec![hunspell, Arc::new(GermanWords)]);
+    assert!(sp.has(Lang::En) && sp.has(de) && !sp.has(el));
+    let st = Settings::default();
+    let mut failed = vec![];
+    let cases: &[(&str, Lang, Option<(&str, Lang)>)] = &[
+        // German typed with the English layout on: y and z swap places.
+        ("yeit", Lang::En, Some(("zeit", de))),
+        ("Yeit", Lang::En, Some(("Zeit", de))),
+        // English and Russian work as before, Russian comes first in the list.
+        ("ghbdtn", Lang::En, Some(("привет", Lang::Ru))),
+        ("руддщ", Lang::Ru, Some(("hello", Lang::En))),
+        // German typed with the Russian layout on.
+        ("нуше", Lang::Ru, Some(("zeit", de))),
+        // Russian typed with the German layout on.
+        ("ghbdtn", de, Some(("привет", Lang::Ru))),
+        // Same letters in English and German: nothing to change, no silent switch.
+        ("hallo", Lang::En, None),
+        // A two-letter German word stays; nothing becomes one ("yu" would be "zu").
+        ("zu", de, None),
+        ("yu", Lang::En, None),
+        // Greek has no speller here: its words are left alone.
+        ("γεια", el, None),
+    ];
+    for (text, lang, expected) in cases {
+        let strokes = ls.get(*lang).strokes_for(text).unwrap_or_else(|| panic!("{text} not typeable"));
+        let got = decide(&sp, &st, &ls, &strokes, *lang).map(|(t, l)| format!("{t} [{l}]"));
+        let expected = expected.map(|(t, l)| format!("{t} [{l}]"));
+        check(&mut failed, &format!("{text} [{lang}]"), got, expected.as_deref());
+    }
+
+    // ⇧⇧: to the layout where it is a word, else to the next one.
+    let s = |w: &str| ls.get(Lang::En).strokes_for(w).unwrap();
+    assert_eq!(pick_target(Some(&sp), &ls, &s("yeit"), Lang::En), Some(de));
+    assert_eq!(pick_target(Some(&sp), &ls, &s("zzxx"), Lang::En), Some(Lang::Ru));
+    assert_eq!(pick_target(None, &ls, &s("yeit"), Lang::En), Some(Lang::Ru));
+
+    // Learned "always convert": English <-> Russian keep the old key format.
+    assert_eq!(learn_always_key(&ls, Lang::En, "zzxx", Lang::Ru), "en:zzxx");
+    assert_eq!(learn_always_key(&ls, Lang::En, "zzxx", de), "en>de:zzxx");
+    let mut st = Settings::default();
+    st.learn_always("en>de:zzxx");
+    check(&mut failed, "always en>de: zzxx", decide(&sp, &st, &ls, &s("zzxx"), Lang::En).map(|r| r.0), Some("yyxx"));
+    let words = raskladka_core::settings::word_entries(&st, &ls);
+    assert_eq!((words[0].word.as_str(), words[0].detail.as_str()), ("zzxx", "всегда → yyxx"));
+    assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
 #[test]
@@ -165,7 +248,6 @@ fn typos() {
     let sp = speller();
     let st = Settings::default();
     let mut failed = vec![];
-    use Lang::{En, Ru};
     for (text, lang, expected) in [
         ("превет", Ru, Some("привет")), ("Превет,", Ru, Some("Привет,")), ("teh", En, None),
         ("recieve", En, Some("receive")), ("привет", Ru, None), ("Kipsala", En, None),
@@ -427,11 +509,11 @@ fn engine_require_typeable() {
 #[test]
 fn caps_lock_flips_letters_only() {
     let ls = layouts();
-    let g = ls.en.stroke_for('g').unwrap();
-    assert_eq!(ls.ru.char(raskladka_core::Stroke { caps: true, ..g }), "П");
-    assert_eq!(ls.ru.char(raskladka_core::Stroke { caps: true, shift: true, ..g }), "п");
-    let one = ls.en.stroke_for('1').unwrap();
-    assert_eq!(ls.en.char(raskladka_core::Stroke { caps: true, ..one }), "1");
+    let g = ls.get(Lang::En).stroke_for('g').unwrap();
+    assert_eq!(ls.get(Lang::Ru).char(raskladka_core::Stroke { caps: true, ..g }), "П");
+    assert_eq!(ls.get(Lang::Ru).char(raskladka_core::Stroke { caps: true, shift: true, ..g }), "п");
+    let one = ls.get(Lang::En).stroke_for('1').unwrap();
+    assert_eq!(ls.get(Lang::En).char(raskladka_core::Stroke { caps: true, ..one }), "1");
 }
 
 #[test]

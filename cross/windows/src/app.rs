@@ -5,6 +5,7 @@
 
 use crate::sys::{self, Hkls};
 use crate::worker::Job;
+use raskladka_core::detector::Spellers;
 use raskladka_core::{AppMode, Ctx, Engine, Hunspell, Lang, SelectionHotkey, Settings, Speller, Yo};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -45,6 +46,10 @@ pub struct Shared {
     pub events: AtomicU64,
     pub cycle: Mutex<Option<Cycle>>,
     pub hkls: Mutex<Hkls>,
+    /// Locale names ("de-DE") of the languages of the layouts, for the spell checkers.
+    pub locales: Mutex<Vec<(Lang, String)>>,
+    /// The built-in English and Russian dictionaries, once loaded.
+    pub hunspell: OnceLock<Arc<dyn Speller>>,
     pub front: Mutex<Front>,
     /// Layout we just asked for; the program may take a moment to switch.
     pub pending_switch: Mutex<Option<(Lang, Instant)>>,
@@ -52,6 +57,8 @@ pub struct Shared {
     pub start: Instant,
     pub config: PathBuf,
     pub hook_ok: AtomicBool,
+    /// "Пауза" in the tray menu: keys pass through untouched until "Продолжить".
+    pub paused: AtomicBool,
     pub ui_hwnd: AtomicIsize,
     pub debug: AtomicBool,
 }
@@ -77,8 +84,7 @@ impl Shared {
 
     /// Current layout, trusting our own recent switch request for a moment.
     pub fn current_lang(&self) -> Option<Lang> {
-        let hkls = *self.hkls.lock().unwrap();
-        let actual = hkls.lang_of(sys::current_hkl());
+        let actual = self.hkls.lock().unwrap().lang_of(sys::current_hkl());
         let mut p = self.pending_switch.lock().unwrap();
         match *p {
             Some((l, t)) if t.elapsed() < Duration::from_millis(400) => {
@@ -120,12 +126,19 @@ impl Shared {
         self.switch_hkl(hkl);
     }
 
-    /// Switches to any installed layout; remembers the request if it is English or Russian.
+    /// Switches to any installed layout; remembers the request if Raskladka uses that layout.
     pub fn switch_hkl(&self, hkl: isize) {
         sys::switch_layout(hkl);
         if let Some(l) = self.hkls.lock().unwrap().lang_of(hkl) {
             *self.pending_switch.lock().unwrap() = Some((l, Instant::now()));
         }
+    }
+
+    /// Pauses or resumes Raskladka without quitting; either way the word state is forgotten.
+    pub fn set_paused(&self, on: bool) {
+        self.paused.store(on, Ordering::Relaxed);
+        *self.cycle.lock().unwrap() = None;
+        self.engine().reset();
     }
 
     /// Saves settings now.
@@ -141,13 +154,20 @@ impl Shared {
         }
     }
 
-    /// Re-reads the installed layouts (the user may add or remove one).
+    /// Re-reads the installed layouts (the user may add or remove one) and, in the
+    /// background, the spell checkers of their languages.
     pub fn reload_layouts(&self) {
-        let (layouts, hkls) = sys::read_layouts();
+        let (layouts, hkls, locales) = sys::read_layouts();
         *self.hkls.lock().unwrap() = hkls;
-        let mut e = self.engine();
-        e.layouts = layouts;
-        e.reset();
+        *self.locales.lock().unwrap() = locales;
+        {
+            let mut e = self.engine();
+            e.layouts = layouts;
+            e.reset();
+        }
+        if self.hunspell.get().is_some() {
+            std::thread::spawn(install_spellers);
+        }
     }
 }
 
@@ -162,6 +182,22 @@ pub fn log(msg: &str) {
     let path = s.config.with_file_name("raskladka.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{:.3} {msg}", s.now());
+    }
+}
+
+/// The built-in dictionaries plus the Windows spell checkers of the other languages.
+fn install_spellers() {
+    let s = shared();
+    let Some(hunspell) = s.hunspell.get().cloned() else { return };
+    let locales = s.locales.lock().unwrap().clone();
+    let win = crate::spell::WinSpeller::new(&locales);
+    let langs: Vec<String> = locales.iter().filter(|(l, _)| win.has(*l)).map(|(_, n)| n.clone()).collect();
+    let sp: Arc<dyn Speller> = Arc::new(Spellers(vec![hunspell, Arc::new(win)]));
+    s.engine().speller = Some(sp);
+    log(&format!("dictionaries loaded; Windows spell checkers: {}", langs.join(", ")));
+    let hwnd = s.ui_hwnd.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, crate::ui::WM_APP_REFRESH, 0, 0) };
     }
 }
 
@@ -181,7 +217,7 @@ pub fn run() {
     let first_run = !config.exists();
     let settings = Settings::load(&config, defaults());
     let debug = settings.debug;
-    let (layouts, hkls) = sys::read_layouts();
+    let (layouts, hkls, locales) = sys::read_layouts();
     let yo = Arc::new(Yo::bundled());
     let engine = Engine::new(layouts, None, yo, settings);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -191,12 +227,15 @@ pub fn run() {
         events: AtomicU64::new(0),
         cycle: Mutex::new(None),
         hkls: Mutex::new(hkls),
+        locales: Mutex::new(locales),
+        hunspell: OnceLock::new(),
         front: Mutex::new(Front::default()),
         pending_switch: Mutex::new(None),
         jobs: tx,
         start: Instant::now(),
         config,
         hook_ok: AtomicBool::new(false),
+        paused: AtomicBool::new(false),
         ui_hwnd: AtomicIsize::new(0),
         debug: AtomicBool::new(debug),
     });
@@ -206,9 +245,8 @@ pub fn run() {
 
     // Dictionaries take a moment; automatic changes start once they are ready.
     std::thread::spawn(|| {
-        let sp: Arc<dyn Speller> = Arc::new(Hunspell::bundled());
-        shared().engine().speller = Some(sp);
-        log("dictionaries loaded");
+        let _ = shared().hunspell.set(Arc::new(Hunspell::bundled()));
+        install_spellers();
     });
     crate::worker::spawn(rx);
     crate::hook::spawn();

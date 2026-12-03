@@ -4,12 +4,38 @@
 use crate::layout::{Lang, Layout, Layouts, Stroke};
 use crate::settings::Settings;
 
-/// Spell checking for the two languages.
+/// Spell checking.
 pub trait Speller: Send + Sync {
     /// True if `word` is spelled correctly in `lang` (as written, case matters).
     fn check(&self, word: &str, lang: Lang) -> bool;
     /// Corrections for a misspelled word, best first.
     fn suggest(&self, word: &str, lang: Lang) -> Vec<String>;
+    /// True if this speller knows `lang`. Without a speller a language takes no part in
+    /// the automatic changes: its words are never checked, so they are never changed.
+    fn has(&self, lang: Lang) -> bool {
+        lang == Lang::En || lang == Lang::Ru
+    }
+}
+
+/// Several spellers: for each language the first that has it answers.
+pub struct Spellers(pub Vec<std::sync::Arc<dyn Speller>>);
+
+impl Spellers {
+    fn for_lang(&self, lang: Lang) -> Option<&dyn Speller> {
+        self.0.iter().find(|s| s.has(lang)).map(|s| s.as_ref())
+    }
+}
+
+impl Speller for Spellers {
+    fn check(&self, word: &str, lang: Lang) -> bool {
+        self.for_lang(lang).is_some_and(|s| s.check(word, lang))
+    }
+    fn suggest(&self, word: &str, lang: Lang) -> Vec<String> {
+        self.for_lang(lang).map(|s| s.suggest(word, lang)).unwrap_or_default()
+    }
+    fn has(&self, lang: Lang) -> bool {
+        self.for_lang(lang).is_some()
+    }
 }
 
 /// Hunspell en_US + ru_RU dictionaries, compiled into the binary.
@@ -33,21 +59,24 @@ impl Hunspell {
         });
         Hunspell { en, ru }
     }
-    fn dict(&self, lang: Lang) -> &spellbook::Dictionary {
+    fn dict(&self, lang: Lang) -> Option<&spellbook::Dictionary> {
         match lang {
-            Lang::En => &self.en,
-            Lang::Ru => &self.ru,
+            Lang::En => Some(&self.en),
+            Lang::Ru => Some(&self.ru),
+            _ => None,
         }
     }
 }
 
 impl Speller for Hunspell {
     fn check(&self, word: &str, lang: Lang) -> bool {
-        self.dict(lang).check(word)
+        self.dict(lang).is_some_and(|d| d.check(word))
     }
     fn suggest(&self, word: &str, lang: Lang) -> Vec<String> {
         let mut out = Vec::new();
-        self.dict(lang).suggest(word, &mut out);
+        if let Some(d) = self.dict(lang) {
+            d.suggest(word, &mut out);
+        }
         out
     }
 }
@@ -65,6 +94,46 @@ pub fn split_core(s: &str) -> (&str, &str, &str) {
 /// Learned-word key: "en:ghbdtn", "ru:руддщ".
 pub fn word_key(lang: Lang, typed: &str) -> String {
     format!("{}:{}", lang.code(), typed.to_lowercase())
+}
+
+/// "Always convert" key with the language to convert to: "en>ru:ghbdtn".
+pub fn always_key(from: Lang, typed: &str, to: Lang) -> String {
+    format!("{}>{}:{}", from.code(), to.code(), typed.to_lowercase())
+}
+
+/// Where a key without a target ("en:ghbdtn", as all keys were with two languages) goes:
+/// English and Russian to each other, other languages to the next layout.
+pub(crate) fn plain_target(layouts: &Layouts, from: Lang) -> Option<Lang> {
+    let others = layouts.others(from);
+    let pair = match from {
+        Lang::En => Some(Lang::Ru),
+        Lang::Ru => Some(Lang::En),
+        _ => None,
+    };
+    pair.filter(|l| others.contains(l)).or_else(|| others.first().copied())
+}
+
+/// The key to learn "always convert `typed` from `from` to `to`": the plain key when that
+/// is where a plain key goes anyway (so English and Russian keep the old format).
+pub fn learn_always_key(layouts: &Layouts, from: Lang, typed: &str, to: Lang) -> String {
+    if plain_target(layouts, from) == Some(to) {
+        word_key(from, typed)
+    } else {
+        always_key(from, typed, to)
+    }
+}
+
+/// The language a learned "always convert" word goes to, if it is learned.
+pub fn always_target(settings: &Settings, layouts: &Layouts, from: Lang, typed: &str) -> Option<Lang> {
+    let others = layouts.others(from);
+    if let Some(to) = others.iter().copied().find(|to| settings.always.contains(&always_key(from, typed, *to))) {
+        return Some(to);
+    }
+    if settings.always.contains(&word_key(from, typed)) {
+        plain_target(layouts, from)
+    } else {
+        None
+    }
 }
 
 /// Rare words and abbreviations the Hunspell dictionaries accept that collide with
@@ -117,8 +186,13 @@ pub fn is_word(sp: &dyn Speller, s: &str, lang: Lang, allow_names: bool) -> bool
         return false;
     }
     if core.len() == 2 {
-        let short = if lang == Lang::En { SHORT_EN } else { SHORT_RU };
-        return short.contains(&lower.as_str());
+        return match lang {
+            Lang::En => SHORT_EN.contains(&lower.as_str()),
+            Lang::Ru => SHORT_RU.contains(&lower.as_str()),
+            // No list for this language: a two-letter word stays where it was typed (the
+            // spell checker decides), but nothing is ever changed into one.
+            _ => !allow_names && sp.check(&lower, lang),
+        };
     }
     if EXTRA_WORDS.contains(&lower.as_str()) {
         return true;
@@ -129,29 +203,17 @@ pub fn is_word(sp: &dyn Speller, s: &str, lang: Lang, allow_names: bool) -> bool
     allow_names && word != lower && core.len() >= 5 && sp.check(&word, lang)
 }
 
-/// Returns the replacement text if the word should be converted, None to leave it alone.
-pub fn decide(sp: &dyn Speller, settings: &Settings, layouts: &Layouts, strokes: &[Stroke], from: Lang) -> Option<String> {
-    let (src, dst) = (layouts.get(from), layouts.get(from.other()));
-    let typed = src.text(strokes);
-    let key = word_key(from, &typed);
-    if settings.never.contains(&key) {
-        return None;
-    }
-    if settings.always.contains(&key) {
-        return Some(dst.text(strokes));
-    }
-    if strokes.len() < 2 || typed.chars().any(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    if is_word(sp, &typed, from, false) {
-        return None;
-    }
-    // Try the whole word, then peel trailing keys that are punctuation in the
-    // current layout ("ghbdtn," -> "привет,").
+/// The text typed with `strokes` in `to`, if it is a word there and looks different from
+/// what was typed in `from`. Tries the whole word, then peels trailing keys that are
+/// punctuation in `from` ("ghbdtn," -> "привет,").
+fn word_in(sp: &dyn Speller, layouts: &Layouts, strokes: &[Stroke], from: Lang, to: Lang) -> Option<String> {
+    let (src, dst) = (layouts.get(from), layouts.get(to));
     let mut cut = strokes.len();
     while cut >= 2 {
         let alt = dst.text(&strokes[..cut]);
-        if is_word(sp, &alt, from.other(), true) {
+        // Layouts that agree on these keys (English and German without y, z or
+        // umlauts) would change nothing but the layout: leave those alone.
+        if alt != src.text(&strokes[..cut]) && is_word(sp, &alt, to, true) {
             return Some(alt + &src.text(&strokes[cut..]));
         }
         let last = src.char(strokes[cut - 1]);
@@ -161,6 +223,44 @@ pub fn decide(sp: &dyn Speller, settings: &Settings, layouts: &Layouts, strokes:
         cut -= 1;
     }
     None
+}
+
+/// Returns the replacement text and its language if the word should be converted,
+/// None to leave it alone. The other layouts are tried in the user's order; only
+/// languages the speller has take part.
+pub fn decide(
+    sp: &dyn Speller,
+    settings: &Settings,
+    layouts: &Layouts,
+    strokes: &[Stroke],
+    from: Lang,
+) -> Option<(String, Lang)> {
+    let src = layouts.get(from);
+    let typed = src.text(strokes);
+    if settings.never.contains(&word_key(from, &typed)) {
+        return None;
+    }
+    if let Some(to) = always_target(settings, layouts, from, &typed) {
+        return Some((layouts.get(to).text(strokes), to));
+    }
+    if strokes.len() < 2 || typed.chars().any(|c| c.is_ascii_digit()) || !sp.has(from) {
+        return None;
+    }
+    if is_word(sp, &typed, from, false) {
+        return None;
+    }
+    layouts
+        .others(from)
+        .into_iter()
+        .filter(|to| sp.has(*to))
+        .find_map(|to| word_in(sp, layouts, strokes, from, to).map(|t| (t, to)))
+}
+
+/// Where ⇧⇧ sends a word: the first other layout in which it is a word, else the next layout.
+pub fn pick_target(sp: Option<&dyn Speller>, layouts: &Layouts, strokes: &[Stroke], from: Lang) -> Option<Lang> {
+    let others = layouts.others(from);
+    sp.and_then(|sp| others.iter().copied().filter(|to| sp.has(*to)).find(|to| word_in(sp, layouts, strokes, from, *to).is_some()))
+        .or_else(|| others.first().copied())
 }
 
 /// Optimal string alignment distance (Levenshtein + adjacent transposition).
@@ -207,6 +307,7 @@ pub fn typo_fix(sp: &dyn Speller, settings: &Settings, text: &str, lang: Lang) -
     let (pre, core, post) = split_core(text);
     let n = core.chars().count();
     if !(4..=30).contains(&n)
+        || !sp.has(lang)
         || !core.chars().all(|c| lang.in_script(c))
         || settings.never.contains(&format!("fix:{}", core.to_lowercase()))
         || is_word(sp, core, lang, true)
@@ -244,7 +345,7 @@ pub fn convert_text(s: &str, layouts: &Layouts) -> Option<(String, Lang)> {
         return None;
     }
     let (src, dst) = if cyr > lat { (Lang::Ru, Lang::En) } else { (Lang::En, Lang::Ru) };
-    let (sl, dl) = (layouts.get(src), layouts.get(dst));
+    let (sl, dl) = (layouts.find(src)?, layouts.find(dst)?);
     let out = s
         .chars()
         .map(|c| match sl.stroke_for(c) {
