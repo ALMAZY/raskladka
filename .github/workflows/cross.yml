@@ -73,7 +73,9 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: macos-latest
+    # Intel: on 3.12.2026 the Apple silicon runners (macos-latest) were short of capacity and
+    # jobs were dropped from the queue. The build is universal either way.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
