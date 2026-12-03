@@ -45,15 +45,15 @@ open ~/Applications/Raskladka.app
 
 ### Windows 10 и 11
 
-1. Откройте [Actions](https://github.com/ALMAZY/raskladka/actions/workflows/cross.yml), последний успешный запуск, скачайте `raskladka-windows-x86_64` (нужен вход в GitHub).
-2. Распакуйте и запустите `raskladka.exe`. Установка не нужна.
+1. Скачайте `raskladka-windows-x86_64.exe` со страницы [последнего релиза](https://github.com/ALMAZY/raskladka/releases/latest).
+2. Запустите его. Установка не нужна.
 3. В Windows должны быть раскладки English и Russian.
 
 Значок EN/RU появится в трее. В программах, запущенных от администратора, Raskladka не работает.
 
 ### Linux (Ubuntu 24.04+, GNOME на Wayland)
 
-Скачайте `raskladka-linux-x86_64` там же, в [Actions](https://github.com/ALMAZY/raskladka/actions/workflows/cross.yml), и выполните:
+Скачайте `raskladka-linux-x86_64.tar.gz` со страницы [последнего релиза](https://github.com/ALMAZY/raskladka/releases/latest) и выполните:
 
 ```bash
 tar xzf raskladka-linux-x86_64.tar.gz
