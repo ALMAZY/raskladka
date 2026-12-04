@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Raskladka — EN ↔ RU keyboard layout switcher for macOS.
+// Raskladka — keyboard layout switcher for macOS: English, Russian and any language
+// the spell checker has.
 import AppKit
 import Carbon
 import ServiceManagement
@@ -16,11 +17,17 @@ func yoDictionaryURL() -> URL? {
 
 enum SelfTest {
     static func run() -> Int32 {
-        let layouts = Layouts()
+        var layouts = Layouts()
+        if layouts.en == nil || layouts.ru == nil {
+            // A build machine has one layout enabled: take the installed ones.
+            layouts = Layouts(ids: ["com.apple.keylayout.ABC", "com.apple.keylayout.US", "com.apple.keylayout.Russian"])
+        }
         guard let en = layouts.en, let ru = layouts.ru else {
-            print("FAIL: need both an English and a Russian layout enabled"); return 1
+            print("FAIL: need both an English and a Russian layout"); return 1
         }
         print("Layouts: \(en.id) / \(ru.id)")
+        // The cases below are about English and Russian only.
+        let pair = Layouts(list: [en, ru])
         // Separate defaults domain so the test never touches the real learned words.
         let testDefaults = UserDefaults(suiteName: "local.raskladka.selftest")!
         testDefaults.removePersistentDomain(forName: "local.raskladka.selftest")
@@ -43,26 +50,70 @@ enum SelfTest {
             ("Yt", en, "Не"), ("Kfndbz", en, "Латвия"), ("Hello", en, nil), ("Riga", en, nil),
             ("Привет", ru, nil), ("Ns", en, "Ты"), ("Rjulf", en, "Когда"),
         ]
-        for (text, layout, expected) in cases {
-            guard let strokes = layout.strokes(for: text), let other = layouts.other(layout) else {
+        // Abbreviations typed in the right layout stay; short words in the wrong layout change.
+        let short: [(String, Layout, String?)] = [
+            ("ок", ru, nil), ("ОК", ru, nil), ("РК", ru, nil), ("РФ", ru, nil), ("тг", ru, nil), ("зп", ru, nil),
+            ("KZ", en, nil), ("RU", en, nil), ("cd", en, nil), ("CEO", en, nil), ("cfg", en, nil), ("afk", en, nil),
+            ("jr", en, nil), ("vs", en, nil), ("hr", en, nil),
+            ("jy", en, "он"), ("yj", en, "но"), ("ещ", ru, "to"), ("шы", ru, "is"), ("щл", ru, "ok"),
+        ]
+        for (text, layout, expected) in cases + short {
+            guard let strokes = layout.strokes(for: text) else {
                 print("SKIP  \(text): not typeable in \(layout.lang)"); continue
             }
-            check("\(text) [\(layout.lang)]", det.decide(strokes, from: layout, to: other), expected)
+            check("\(text) [\(layout.lang)]", det.decide(strokes, from: layout, layouts: pair)?.0, expected)
         }
         // Learning: a "never" word is left alone, an "always" word converts.
         store.learnNever(Detector.key("en", "ghbdtn"))
-        check("learned never: ghbdtn", det.decide(en.strokes(for: "ghbdtn")!, from: en, to: ru), nil)
+        check("learned never: ghbdtn", det.decide(en.strokes(for: "ghbdtn")!, from: en, layouts: pair)?.0, nil)
         store.learnAlways(Detector.key("en", "zzxx"))
-        check("learned always: zzxx", det.decide(en.strokes(for: "zzxx")!, from: en, to: ru), "яячч")
+        check("learned always: zzxx", det.decide(en.strokes(for: "zzxx")!, from: en, layouts: pair)?.0, "яячч")
         store.never = []; store.always = []
 
-        // Selection conversion.
+        // Selection conversion, and the cycle back.
         for (text, expected) in [("ghbdtn vbh", "привет мир"), ("руддщ цщкдв", "hello world")] {
-            check("selection \(text)", Detector.convertText(text, layouts: layouts)?.0, expected)
+            check("selection \(text)", Detector.cycleText(text, list: [en, ru], current: nil, from: nil)?.0, expected)
         }
-        // Typos.
+        check("selection again", Detector.cycleText("привет мир", list: [en, ru], current: nil, from: 1)?.0, "ghbdtn vbh")
+
+        // A third language: German (installed with macOS, spell checker built in).
+        let three = Layouts(ids: [en.id, ru.id, "com.apple.keylayout.German"])
+        if let en3 = three.en, let ru3 = three.ru, let de = three.find("de"), det.knows("de") {
+            let lang3: [(String, Layout, String?, String?)] = [
+                ("jetyt", en3, "jetzt", "de"),  // German typed with the English layout: y and z swap
+                ("оуене", ru3, "jetzt", "de"),  // German typed with the Russian layout
+                ("ghbdtn", de, "привет", "ru"), // Russian typed with the German layout
+                ("ghbdtn", en3, "привет", "ru"), // English -> Russian as before
+                ("hallo", en3, nil, nil),        // the same letters in English and German: left alone
+            ]
+            for (text, layout, expected, lang) in lang3 {
+                guard let strokes = layout.strokes(for: text) else { print("SKIP  \(text)"); continue }
+                let r = det.decide(strokes, from: layout, layouts: three)
+                check("\(text) [\(layout.lang)]", r.map { $0.0 + " [" + $0.1.lang + "]" },
+                      expected.map { $0 + " [" + lang! + "]" })
+            }
+            let list = [en3, ru3, de]
+            check("cycle en -> ru", Detector.cycleText("zeit", list: list, current: 0, from: nil)?.0, "яуше")
+            check("cycle ru -> de", Detector.cycleText("яуше", list: list, current: nil, from: 1)?.0, "yeit")
+            check("cycle de -> en", Detector.cycleText("yeit", list: list, current: nil, from: 2)?.0, "zeit")
+            check("learn key en -> ru", Detector.learnAlwaysKey(en3, "zzxx", ru3, three), "en:zzxx")
+            check("learn key en -> de", Detector.learnAlwaysKey(en3, "zzxx", de, three), "en>de:zzxx")
+            store.learnAlways("en>de:zzxx")
+            check("always en>de: zzxx", det.decide(en3.strokes(for: "zzxx")!, from: en3, layouts: three)?.0, "yyxx")
+            store.never = []; store.always = []
+        } else {
+            print("SKIP  German: no German layout or spell checker here")
+        }
+        // Typos. They come from the macOS autocorrection; a build machine may have none for
+        // Russian, so those cases are skipped there rather than failed.
+        let ruAutocorrection = NSSpellChecker.shared.correction(
+            forWordRange: NSRange(location: 0, length: ("превет" as NSString).length), in: "превет",
+            language: "ru", inSpellDocumentWithTag: 0) != nil
         for (text, lang, expected) in [("превет", "ru", "привет"), ("Превет,", "ru", "Привет,"), ("teh", "en", nil),
                                        ("recieve", "en", "receive"), ("привет", "ru", nil), ("Kipsala", "en", nil)] {
+            if lang == "ru", expected != nil, !ruAutocorrection {
+                print("SKIP  typo \(text): no Russian autocorrection on this machine"); continue
+            }
             check("typo \(text)", det.typoFix(text, lang: lang), expected)
         }
         // Ё.
@@ -141,18 +192,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         img?.isTemplate = true
         button.image = img
         button.imagePosition = .imageLeading
-        button.title = engine.running ? " " + (layouts.current()?.lang.uppercased() ?? "··") : ""
-        button.appearsDisabled = engine.running && (!store.enabled || currentMode != .full)
+        button.title = engine.running ? " " + (layouts.currentAny()?.lang.uppercased() ?? "··") : ""
+        button.appearsDisabled = engine.running && (engine.paused || !store.enabled || currentMode != .full)
     }
 
     var statusText: String {
         var lines: [String] = []
         lines.append(engine.running ? "Доступ: выдан." : "Доступ НЕ выдан: Настройки → Конфиденциальность и безопасность → Универсальный доступ → Raskladka.")
-        if let en = layouts.en, let ru = layouts.ru {
+        if layouts.ready {
             let short = { (l: Layout) in l.id.replacingOccurrences(of: "com.apple.keylayout.", with: "") }
-            lines.append("Раскладки: \(short(en)) ↔ \(short(ru)). Словарь ё: \(yo.count) форм.")
+            let names = layouts.all.map(short).joined(separator: ", ")
+            let noDict = layouts.all.filter { !detector.knows($0.lang) }.map { $0.lang.uppercased() }
+            let missing = noDict.isEmpty ? "" : " Без словаря: \(noDict.joined(separator: ", "))."
+            lines.append("Раскладки: \(names).\(missing) Словарь ё: \(yo.count) форм.")
         } else {
-            lines.append("Раскладки: включите ABC и Russian в настройках клавиатуры.")
+            lines.append("Раскладки: включите хотя бы две в настройках клавиатуры.")
         }
         return lines.joined(separator: "\n")
     }
@@ -172,7 +226,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
         if !layouts.ready {
-            menu.addItem(disabled("Включите раскладки ABC и Russian"))
+            menu.addItem(disabled("Включите вторую раскладку"))
+            menu.addItem(.separator())
+        }
+        if engine.paused {
+            menu.addItem(disabled("На паузе: ничего не меняется"))
             menu.addItem(.separator())
         }
 
@@ -203,9 +261,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
         menu.addItem(disabled("⇧⇧  отменить / перевести последнее слово"))
-        menu.addItem(disabled("⌥⇧  перевести выделенный текст"))
+        menu.addItem(disabled("⌥⇧  перевести выделенное (ещё раз: следующая раскладка)"))
         menu.addItem(.separator())
         menu.addItem(item("Настройки…", #selector(openSettings), key: ","))
+        menu.addItem(item(engine.paused ? "Продолжить" : "Пауза", #selector(togglePause)))
         menu.addItem(item("Выйти", #selector(quit), key: "q"))
     }
 
@@ -222,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func toggleEnabled() { store.enabled.toggle(); engine.resetAll(); refreshTitle() }
+    @objc func togglePause() { engine.setPaused(!engine.paused); refreshTitle() }
     @objc func toggleTypos() { store.typos.toggle() }
     @objc func toggleYo() { store.yo.toggle() }
 

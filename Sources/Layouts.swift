@@ -19,7 +19,7 @@ func tisProp<T>(_ src: TISInputSource, _ key: CFString) -> T? {
 final class Layout {
     let source: TISInputSource
     let id: String
-    let lang: String // "en" or "ru"
+    let lang: String // language code: "en", "ru", "de"...
     private var table: [UInt16: (plain: String, shifted: String)] = [:]
     private(set) var reverse: [Character: Stroke] = [:]
 
@@ -93,39 +93,82 @@ final class Layout {
 
 /// Finds the enabled English and Russian layouts and switches between them.
 final class Layouts {
-    private(set) var en: Layout?
-    private(set) var ru: Layout?
+    /// The first layout of each language: the automatic changes work between these.
+    private(set) var all: [Layout] = []
+    /// Every enabled layout: the selection hotkey cycles through these.
+    private(set) var every: [Layout] = []
+    /// Fixed layouts by input source ID (self-test), installed even if not enabled.
+    private let ids: [String]?
+    private var fixed = false
 
-    init() { reload() }
+    init(ids: [String]? = nil) {
+        self.ids = ids
+        reload()
+    }
+
+    /// A fixed set of layouts (self-test).
+    init(list: [Layout]) {
+        ids = nil
+        fixed = true
+        for l in list where !all.contains(where: { $0.lang == l.lang }) { all.append(l) }
+        every = list
+    }
+
+    /// "en" from "en", "en-GB" or "zh-Hans".
+    static func langCode(_ language: String) -> String {
+        String(language.prefix { $0 != "-" && $0 != "_" }).lowercased()
+    }
 
     func reload() {
-        en = nil; ru = nil
+        if fixed { return }
+        all = []; every = []
         let filter = [kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String] as CFDictionary
-        guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] else { return }
-        for src in list {
+        guard let list = TISCreateInputSourceList(filter, ids != nil)?.takeRetainedValue() as? [TISInputSource] else { return }
+        var sources = list
+        if let ids {
+            sources = ids.compactMap { id in list.first { (tisProp($0, kTISPropertyInputSourceID) as String?) == id } }
+        }
+        for src in sources {
             guard (tisProp(src, kTISPropertyInputSourceType) as String?) == (kTISTypeKeyboardLayout as String),
-                  (tisProp(src, kTISPropertyInputSourceIsSelectCapable) as Bool?) == true,
+                  ids != nil || (tisProp(src, kTISPropertyInputSourceIsSelectCapable) as Bool?) == true,
                   let langs: [String] = tisProp(src, kTISPropertyInputSourceLanguages),
-                  let first = langs.first else { continue }
-            if ru == nil, first.hasPrefix("ru") {
-                ru = Layout(source: src, lang: "ru")
-            } else if en == nil, first.hasPrefix("en") {
-                en = Layout(source: src, lang: "en")
-            }
+                  let first = langs.first,
+                  let layout = Layout(source: src, lang: Layouts.langCode(first)) else { continue }
+            every.append(layout)
+            if !all.contains(where: { $0.lang == layout.lang }) { all.append(layout) }
         }
     }
 
-    var ready: Bool { en != nil && ru != nil }
+    func find(_ lang: String) -> Layout? { all.first { $0.lang == lang } }
+    var en: Layout? { find("en") }
+    var ru: Layout? { find("ru") }
 
-    func current() -> Layout? {
-        guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-              let id: String = tisProp(cur, kTISPropertyInputSourceID) else { return nil }
-        if en?.id == id { return en }
-        if ru?.id == id { return ru }
-        return nil
+    /// The automatic changes need two languages.
+    var ready: Bool { all.count >= 2 }
+
+    private func currentID() -> String? {
+        guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
+        return tisProp(cur, kTISPropertyInputSourceID)
     }
 
-    func other(_ l: Layout) -> Layout? { l === en ? ru : en }
+    /// The current layout, if it is the one Raskladka uses for its language.
+    func current() -> Layout? {
+        guard let id = currentID() else { return nil }
+        return all.first { $0.id == id }
+    }
+
+    /// The current layout among all enabled ones (selection hotkey, menu bar title).
+    func currentAny() -> Layout? {
+        guard let id = currentID() else { return nil }
+        return every.first { $0.id == id }
+    }
+
+    /// The other languages' layouts in the system's order, starting after `l`.
+    func others(_ l: Layout) -> [Layout] {
+        let n = all.count
+        let start = all.firstIndex { $0 === l }.map { $0 + 1 } ?? 0
+        return (0..<n).map { all[(start + $0) % n] }.filter { $0.lang != l.lang }
+    }
 
     func select(_ l: Layout) { TISSelectInputSource(l.source) }
 }
