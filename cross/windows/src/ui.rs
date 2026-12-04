@@ -444,7 +444,7 @@ fn hotkey_index(h: SelectionHotkey) -> usize {
 }
 
 fn sound_index(name: &str) -> usize {
-    sys::SOUNDS.iter().position(|(n, _)| *n == name).unwrap_or(0)
+    sys::sounds().iter().position(|(n, _)| n == name).unwrap_or(0)
 }
 
 /// Puts the current settings into the window's controls.
@@ -538,7 +538,7 @@ fn build_settings(hwnd: HWND) {
     ctl(hwnd, "BUTTON", "Очистить всё", BUTTON, 0, ID_WORD_CLEAR, 636, 478, 156, 28);
 
     combo_fill(ID_HOTKEY, &SelectionHotkey::ALL.map(|h| h.title()), 0);
-    let sounds: Vec<&str> = sys::SOUNDS.iter().map(|(_, t)| *t).collect();
+    let sounds: Vec<&str> = sys::sounds().iter().map(|(_, t)| t.as_str()).collect();
     combo_fill(ID_SND_SWITCH, &sounds, 0);
     combo_fill(ID_SND_FIX, &sounds, 0);
     combo_fill(ID_APP_MODE, &AppMode::ALL.map(|m| m.title()), 2);
@@ -562,7 +562,8 @@ fn on_settings_command(id: i32, code: u32) {
         }
         (ID_HOTKEY, CBN_SELCHANGE) => s.engine().settings.selection_hotkey = SelectionHotkey::ALL[combo_sel(ID_HOTKEY).min(2)],
         (ID_SND_SWITCH | ID_SND_FIX, CBN_SELCHANGE) => {
-            let name = sys::SOUNDS[combo_sel(id).min(sys::SOUNDS.len() - 1)].0.to_string();
+            let list = sys::sounds();
+            let name = list[combo_sel(id).min(list.len() - 1)].0.clone();
             sys::play(&name);
             let mut e = s.engine();
             if id == ID_SND_SWITCH {
