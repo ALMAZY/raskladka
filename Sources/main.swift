@@ -368,7 +368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.update = r
                 found = r
                 alert.messageText = "Доступна версия \(r.version)"
-                alert.informativeText = "У вас \(Updates.current). На странице выпуска есть Raskladka-macos.zip. После замены программы macOS попросит снова выдать ей Универсальный доступ."
+                alert.informativeText = "У вас \(Updates.current). На странице выпуска есть Raskladka-macos.dmg. После замены программы macOS попросит снова выдать ей Универсальный доступ."
                 alert.addButton(withTitle: "Открыть страницу")
                 alert.addButton(withTitle: "Позже")
             case .success(nil):

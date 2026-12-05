@@ -106,7 +106,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: raskladka-macos
-          path: build/Raskladka-macos.zip
+          path: |
+            build/Raskladka-macos.dmg
+            build/Raskladka-macos.zip
           if-no-files-found: error
 
   release:
@@ -125,7 +127,7 @@ jobs:
           mkdir release
           cp artifacts/raskladka-windows-x86_64/raskladka.exe release/raskladka-windows-x86_64.exe
           cp artifacts/raskladka-linux-x86_64/raskladka-linux-x86_64.tar.gz release/
-          cp artifacts/raskladka-macos/Raskladka-macos.zip release/
+          cp artifacts/raskladka-macos/Raskladka-macos.dmg artifacts/raskladka-macos/Raskladka-macos.zip release/
           ls -l release
 
       # Signs every file with the release signing key; the trusted comment names the release
