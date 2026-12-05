@@ -3,7 +3,7 @@
 # Builds Raskladka.app and installs it to ~/Applications.
 #   ./build.sh            build + install
 #   ./build.sh --test     build + run the self-test only
-#   ./build.sh --release  universal build (Apple silicon + Intel) zipped to build/Raskladka-macos.zip
+#   ./build.sh --release  universal build (Apple silicon + Intel): build/Raskladka-macos.dmg and .zip
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -47,6 +47,15 @@ if [[ "${1:-}" == "--release" ]]; then
   rm -f build/Raskladka-macos.zip
   ditto -c -k --keepParent "$APP" build/Raskladka-macos.zip
   echo "Packed: build/Raskladka-macos.zip"
+  # Disk image: the app and a link to /Applications to drag it onto.
+  DMG_DIR=build/dmg
+  rm -rf "$DMG_DIR" build/Raskladka-macos.dmg
+  mkdir -p "$DMG_DIR"
+  cp -R "$APP" "$DMG_DIR/"
+  ln -s /Applications "$DMG_DIR/Applications"
+  hdiutil create -quiet -volname Raskladka -srcfolder "$DMG_DIR" -fs HFS+ -format UDZO -ov build/Raskladka-macos.dmg
+  rm -rf "$DMG_DIR"
+  echo "Packed: build/Raskladka-macos.dmg"
   exit 0
 fi
 

@@ -33,7 +33,7 @@
 
 ### macOS 13 и новее
 
-1. Скачайте `Raskladka-macos.zip` со страницы [последнего релиза](https://github.com/ALMAZY/raskladka/releases/latest), распакуйте и перенесите `Raskladka.app` в «Программы».
+1. Скачайте `Raskladka-macos.dmg` со страницы [последнего релиза](https://github.com/ALMAZY/raskladka/releases/latest), откройте его и перетащите `Raskladka.app` в «Программы».
 2. Первый запуск: правой кнопкой по `Raskladka.app` → «Открыть» → «Открыть». Сборка не подписана сертификатом Apple, поэтому macOS спрашивает один раз.
 3. Системные настройки → Конфиденциальность и безопасность → Универсальный доступ → включить Raskladka.
 
