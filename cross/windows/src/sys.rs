@@ -385,6 +385,13 @@ pub fn play(name: &str) {
     }
 }
 
+/// Opens a web page in the default browser.
+pub fn open_url(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let (op, u) = (wide("open"), wide(url));
+    unsafe { ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+}
+
 // ---------- Autostart ----------
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";

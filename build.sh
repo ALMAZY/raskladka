@@ -11,6 +11,11 @@ APP=build/Raskladka.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
+# A release build takes its version from the tag (CI sets RASKLADKA_VERSION): the update
+# check compares it with the latest release.
+if [[ -n "${RASKLADKA_VERSION:-}" ]]; then
+  plutil -replace CFBundleShortVersionString -string "$RASKLADKA_VERSION" "$APP/Contents/Info.plist"
+fi
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp vendor/eyo/safe.txt "$APP/Contents/Resources/yo-safe.txt"
 cp vendor/eyo/LICENSE "$APP/Contents/Resources/yo-LICENSE.txt"

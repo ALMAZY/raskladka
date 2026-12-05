@@ -69,6 +69,8 @@ pub struct Settings {
     pub always: BTreeSet<String>,
     /// Write key codes (no text) to the log.
     pub debug: bool,
+    /// Ask GitHub once a day whether a newer version is out (nothing else is sent).
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -84,6 +86,7 @@ impl Default for Settings {
             never: BTreeSet::new(),
             always: BTreeSet::new(),
             debug: false,
+            updates: true,
         }
     }
 }

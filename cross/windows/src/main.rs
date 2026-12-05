@@ -13,6 +13,8 @@ mod sys;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod worker;
 
 #[cfg(windows)]

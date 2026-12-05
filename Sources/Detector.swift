@@ -36,6 +36,8 @@ final class Store: ObservableObject {
     @Published var fixSound: String { didSet { d.set(fixSound, forKey: "fixSound") } }
     /// bundle id -> AppMode raw value. Apps not listed run in .full.
     @Published var appModes: [String: String] { didSet { d.set(appModes, forKey: "appModes") } }
+    /// Once a day ask GitHub whether a newer version is out.
+    @Published var checkUpdates: Bool { didSet { d.set(checkUpdates, forKey: "checkUpdates") } }
     /// Learned keys. "en:ghbdtn" / "ru:руддщ" = layout words, "fix:превет" = typo fixes,
     /// "yo:еще" = ё fixes. never = leave alone, always = always convert (layout words only).
     @Published var never: Set<String> { didSet { d.set(Array(never), forKey: "never") } }
@@ -48,6 +50,7 @@ final class Store: ObservableObject {
         yo = d.object(forKey: "yo") as? Bool ?? true
         switchSound = d.string(forKey: "switchSound") ?? "Tink"
         fixSound = d.string(forKey: "fixSound") ?? "Pop"
+        checkUpdates = d.object(forKey: "checkUpdates") as? Bool ?? true
         never = Set(d.stringArray(forKey: "never") ?? [])
         always = Set(d.stringArray(forKey: "always") ?? [])
         if let m = d.dictionary(forKey: "appModes") as? [String: String] {

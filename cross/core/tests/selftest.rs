@@ -244,6 +244,26 @@ fn selection_cycle() {
 }
 
 #[test]
+fn update_check() {
+    use raskladka_core::update::{is_newer, release_from_url, VERSION};
+    assert!(is_newer("0.2.0", "0.1.0") && is_newer("1.0", "0.9.9") && is_newer("v0.1.1", "0.1.0"));
+    assert!(!is_newer("0.1.0", "0.1.0") && !is_newer("0.1.0", "0.2.0") && !is_newer("garbage", "0.1.0"));
+    assert!(!is_newer("0.10.0", "0.10.1") && is_newer("0.10.0", "0.9.0"));
+    assert!(!VERSION.is_empty());
+    let r = release_from_url("https://github.com/ALMAZY/raskladka/releases/tag/v0.2.0\n").unwrap();
+    assert_eq!((r.version.as_str(), r.tag.as_str()), ("0.2.0", "v0.2.0"));
+    assert_eq!(
+        r.download_url("raskladka-windows-x86_64.exe"),
+        "https://github.com/ALMAZY/raskladka/releases/download/v0.2.0/raskladka-windows-x86_64.exe"
+    );
+    // No release yet (GitHub shows the list), another repository, odd tags: nothing.
+    assert_eq!(release_from_url("https://github.com/ALMAZY/raskladka/releases"), None);
+    assert_eq!(release_from_url("https://github.com/someone/raskladka/releases/tag/v9.0.0"), None);
+    assert_eq!(release_from_url("https://github.com/ALMAZY/raskladka/releases/tag/nightly"), None);
+    assert_eq!(release_from_url("https://github.com/ALMAZY/raskladka/releases/tag/v1.0/../x"), None);
+}
+
+#[test]
 fn typos() {
     let sp = speller();
     let st = Settings::default();
