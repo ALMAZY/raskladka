@@ -74,7 +74,7 @@ pub fn shared() -> &'static Shared {
 }
 
 pub fn defaults() -> Settings {
-    Settings::with_defaults(DEFAULT_OFF, SelectionHotkey::CtrlShift, sys::DEFAULT_SWITCH_SOUND, sys::DEFAULT_FIX_SOUND)
+    Settings::with_defaults(DEFAULT_OFF, SelectionHotkey::CtrlShift)
 }
 
 impl Shared {

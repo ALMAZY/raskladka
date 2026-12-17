@@ -49,7 +49,7 @@ pub fn shared() -> &'static Shared {
 }
 
 pub fn defaults() -> Settings {
-    Settings::with_defaults(DEFAULT_OFF, SelectionHotkey::AltShift, "audio-volume-change", "message")
+    Settings::with_defaults(DEFAULT_OFF, SelectionHotkey::AltShift)
 }
 
 pub fn log(msg: &str) {
@@ -121,18 +121,33 @@ impl Shared {
     }
 }
 
-pub fn play(name: &str) {
-    if name.is_empty() {
-        return;
+/// A built-in sound as a file the sound players can open: written once to the runtime
+/// directory ($XDG_RUNTIME_DIR, private to the user).
+fn sound_file(name: &str) -> Option<PathBuf> {
+    let wav = raskladka_core::sound::wav(name)?;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("raskladka");
+    let path = dir.join(format!("{name}.wav"));
+    if std::fs::metadata(&path).map(|m| m.len() as usize).ok() != Some(wav.len()) {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, wav).ok()?;
     }
-    let spawned = std::process::Command::new("canberra-gtk-play")
-        .args(["-i", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    if spawned.is_err() {
-        let path = format!("/usr/share/sounds/freedesktop/stereo/{name}.oga");
-        let _ = std::process::Command::new("paplay").arg(path).stderr(std::process::Stdio::null()).spawn();
+    Some(path)
+}
+
+/// Plays a built-in sound with the first player there is: paplay (PulseAudio and
+/// PipeWire), pw-play, aplay.
+pub fn play(name: &str) {
+    let Some(path) = sound_file(name) else { return };
+    for (player, args) in [("paplay", &[][..]), ("pw-play", &[][..]), ("aplay", &["-q"][..])] {
+        let spawned = std::process::Command::new(player)
+            .args(args)
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if spawned.is_ok() {
+            return;
+        }
     }
 }
 
@@ -228,12 +243,15 @@ impl Loop {
         let s = shared();
         for a in actions {
             match a {
-                Action::Replace { delete, text, text_layout, resend, switch_to } => {
+                Action::Replace { delete, text, text_layout, resend, switch_to, swallowed } => {
                     let Some(layouts) = s.engine().layouts.clone() else { return };
                     // Key codes type in the active layout: switch first. If that fails,
                     // leave the word as it is and give back the swallowed key.
                     if !self.switch(text_layout) {
                         log("layout switch failed: change skipped");
+                        if let Some((from, typed)) = &swallowed {
+                            self.out.type_text(layouts.get(*from), typed, self.caps);
+                        }
                         if let Some(k) = resend {
                             self.out.tap(k.key);
                         }

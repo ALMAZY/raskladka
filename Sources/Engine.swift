@@ -36,6 +36,13 @@ final class Engine {
     // (pendingReject counts the backspaces left), then typed the same keys again.
     private var pendingReject: (strokes: [Stroke], key: String, layoutID: String, remaining: Int)?
     private var rejected: (strokes: [Stroke], key: String, layoutID: String)?
+    // Changes while typing. `midDone`: this word is decided (changed, undone, or too long).
+    // `midChange`: the change made in this word, for ⇧⇧. `midRejected`: a change whose
+    // letters were all erased; the same keys typed again in the first layout teach "leave it".
+    private struct MidChange { let strokes: [Stroke]; let from: Layout; let to: Layout; let key: String }
+    private var midDone = false
+    private var midChange: MidChange?
+    private var midRejected: MidChange?
     // Modifier-tap tracking.
     private var chordPeak: CGEventFlags = []
     private var chordKeyPressed = false
@@ -91,6 +98,7 @@ final class Engine {
     func resetAll() {
         buffer = []; bufferLayoutID = nil; lastWord = nil; lastAction = nil
         pendingReject = nil; rejected = nil
+        midDone = false; midChange = nil; midRejected = nil
     }
 
     /// Pauses or resumes without quitting; either way the word state is forgotten.
@@ -137,8 +145,8 @@ final class Engine {
         let flags = event.flags
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
             // Keep `rejected`: the user may switch the layout with a shortcut before retyping.
-            let keep = rejected
-            resetAll(); rejected = keep
+            let keep = (rejected, midRejected)
+            resetAll(); (rejected, midRejected) = keep
             return true
         }
         switch code {
@@ -147,6 +155,10 @@ final class Engine {
             if !buffer.isEmpty {
                 buffer.removeLast()
                 pendingReject = nil
+                if buffer.isEmpty {
+                    if midChange != nil { midRejected = midChange }
+                    midChange = nil; midDone = false
+                }
             } else if let p = pendingReject {
                 if p.remaining <= 1 {
                     rejected = (p.strokes, p.key, p.layoutID); pendingReject = nil
@@ -162,18 +174,46 @@ final class Engine {
         }
         let stroke = Stroke(key: code, shift: flags.contains(.maskShift), caps: flags.contains(.maskAlphaShift))
         guard let cur = layouts.current(), !cur.char(stroke).isEmpty else { resetAll(); return true }
-        if bufferLayoutID != cur.id { buffer = []; bufferLayoutID = cur.id }
+        if bufferLayoutID != cur.id { buffer = []; bufferLayoutID = cur.id; midDone = false; midChange = nil }
         buffer.append(stroke)
         if buffer.count > 60 { buffer = [] } // not a word
         lastAction = nil; lastWord = nil; pendingReject = nil
-        return true
+        return midword(cur)
+    }
+
+    /// While a word is typed: once its first letters show the wrong layout, the key just
+    /// pressed is swallowed, the letters are typed again for the right layout, and the layout
+    /// switches. Returns false to swallow the key.
+    private func midword(_ cur: Layout) -> Bool {
+        guard autoAllowed, store.enabled, store.midword, !midDone, !buffer.isEmpty else { return true }
+        if buffer.count > Detector.midMax { midDone = true; return true }
+        if let r = midRejected {
+            if r.from.id == cur.id && r.strokes == buffer {
+                store.learnNever(r.key)
+                midRejected = nil; midDone = true
+                return true
+            }
+            if !r.strokes.starts(with: buffer) || r.from.id != cur.id { midRejected = nil }
+        }
+        guard let (text, to) = detector.midword(buffer, from: cur, layouts: layouts) else { return true }
+        let before = cur.text(buffer.dropLast())
+        replace(deleteCount: before.count, insert: text)
+        layouts.select(to)
+        bufferLayoutID = to.id
+        midChange = MidChange(strokes: buffer, from: cur, to: to, key: Detector.midKey(cur.lang, cur.text(buffer)))
+        midDone = true
+        store.play(store.switchSound)
+        onConvert?()
+        return false
     }
 
     private func boundary(code: UInt16, event: CGEvent) -> Bool {
         lastAction = nil; lastWord = nil
         let strokes = buffer
         let layoutID = bufferLayoutID
+        let mid = midChange
         buffer = []
+        midChange = nil; midDone = false; midRejected = nil
         guard !strokes.isEmpty, let from = layouts.current(), from.id == layoutID else { return true }
         let isSpace = code == 49
         let typed = from.text(strokes)
@@ -208,6 +248,13 @@ final class Engine {
         }
         guard let out, out != typed else {
             if isSpace { lastWord = (strokes, from) }
+            // Changed while typing: ⇧⇧ right after the space still undoes it, and learns the
+            // whole word (which also stops the change while typing).
+            if isSpace, let m = mid, m.to === from {
+                let original = m.from.text(strokes)
+                lastAction = Action(deleteCount: typed.count + 1, restoreText: original + " ", restoreLayout: m.from,
+                                    key: Detector.key(m.from.lang, original), manual: false)
+            }
             return true
         }
         replace(deleteCount: typed.count, insert: out)
@@ -271,8 +318,20 @@ final class Engine {
             return
         }
         guard let from = layouts.current() else { return }
+        if !buffer.isEmpty, let m = midChange, m.to === from {
+            // Undo a change made while typing: back to the first layout, letters learned.
+            let typed = from.text(buffer)
+            replace(deleteCount: typed.count, insert: m.from.text(buffer))
+            layouts.select(m.from)
+            bufferLayoutID = m.from.id
+            store.learnNever(m.key)
+            midChange = nil; midDone = true
+            onConvert?()
+            return
+        }
         if !buffer.isEmpty {
             // Mid-word: convert what is typed so far and keep typing in the new layout.
+            midDone = true
             guard let to = detector.pickTarget(buffer, from: from, layouts: layouts) else { return }
             let typed = from.text(buffer)
             replace(deleteCount: typed.count, insert: to.text(buffer))
