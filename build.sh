@@ -20,6 +20,12 @@ cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp vendor/eyo/safe.txt "$APP/Contents/Resources/yo-safe.txt"
 cp vendor/eyo/LICENSE "$APP/Contents/Resources/yo-LICENSE.txt"
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+# Built-in sounds, and the English and Russian dictionaries for changes while typing.
+cp sounds/*.wav "$APP/Contents/Resources/"
+for d in en_US ru_RU; do
+  cp "cross/vendor/hunspell/$d/$d.aff" "cross/vendor/hunspell/$d/$d.dic" "$APP/Contents/Resources/"
+  cp "cross/vendor/hunspell/$d/LICENSE" "$APP/Contents/Resources/$d-LICENSE.txt"
+done
 
 SWIFT=(swiftc -O -swift-version 5 Sources/*.swift
   -framework Cocoa -framework Carbon -framework ServiceManagement -framework SwiftUI)

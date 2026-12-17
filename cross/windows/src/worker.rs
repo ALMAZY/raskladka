@@ -106,15 +106,19 @@ fn run(actions: Vec<Action>, uia: Option<&IUIAutomation>) {
     let s = shared();
     for a in actions {
         match a {
-            Action::Replace { delete, text, resend, switch_to, .. } => {
-                // An automatic change (it swallowed a boundary key) never touches a password.
-                if let Some(k) = resend {
-                    if in_password_field(uia) {
-                        log("password field: change skipped");
-                        sys::resend_boundary(k.key);
-                        s.engine().reset();
-                        return;
+            Action::Replace { delete, text, resend, switch_to, swallowed, .. } => {
+                // An automatic change (it swallowed a key) never touches a password: give
+                // the key back as it was.
+                if (resend.is_some() || swallowed.is_some()) && in_password_field(uia) {
+                    log("password field: change skipped");
+                    if let Some((_, typed)) = &swallowed {
+                        sys::type_text(typed);
                     }
+                    if let Some(k) = resend {
+                        sys::resend_boundary(k.key);
+                    }
+                    s.engine().reset();
+                    return;
                 }
                 sys::backspaces(delete);
                 sys::type_text(&text);

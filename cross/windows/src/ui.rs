@@ -33,6 +33,7 @@ const CMD_PAUSE: usize = 22;
 const CMD_UPDATE: usize = 23;
 const CMD_UPDATE_PAGE: usize = 24;
 const CMD_CHECK: usize = 25;
+const CMD_MIDWORD: usize = 26;
 
 // Settings window controls.
 const ID_STATUS: i32 = 100;
@@ -44,6 +45,7 @@ const ID_SND_SWITCH: i32 = 105;
 const ID_SND_FIX: i32 = 106;
 const ID_AUTOSTART: i32 = 107;
 const ID_UPDATES: i32 = 108;
+const ID_MIDWORD: i32 = 109;
 const ID_APPS: i32 = 200;
 const ID_APP_EDIT: i32 = 201;
 const ID_APP_MODE: i32 = 202;
@@ -227,9 +229,10 @@ fn hotkey_label(h: SelectionHotkey) -> String {
 
 fn show_menu(hwnd: HWND) {
     let s = shared();
-    let (enabled, typos, yo, hotkey, ready) = {
+    let (enabled, midword, typos, yo, hotkey, ready) = {
         let e = s.engine();
-        (e.settings.enabled, e.settings.typos, e.settings.yo, e.settings.selection_hotkey, e.layouts.is_some())
+        let st = &e.settings;
+        (st.enabled, st.midword, st.typos, st.yo, st.selection_hotkey, e.layouts.is_some())
     };
     let app = LAST_APP.with(|a| a.borrow().clone());
     let mode = s.engine().settings.mode(app.as_deref());
@@ -250,6 +253,8 @@ fn show_menu(hwnd: HWND) {
             append(m, MF_SEPARATOR, 0, "");
         }
         append(m, MF_STRING | check(enabled), CMD_ENABLED, "Автопереключение");
+        let mid_flags = if enabled { MF_STRING | check(midword) } else { MF_GRAYED | check(midword) };
+        append(m, mid_flags, CMD_MIDWORD, "Менять во время набора");
         append(m, MF_STRING | check(typos), CMD_TYPOS, "Исправлять опечатки");
         append(m, MF_STRING | check(yo), CMD_YO, "Ставить ё");
         if let Some(app) = &app {
@@ -288,11 +293,12 @@ fn show_menu(hwnd: HWND) {
 fn on_menu(cmd: usize, app: Option<&str>) {
     let s = shared();
     match cmd {
-        CMD_ENABLED | CMD_TYPOS | CMD_YO => {
+        CMD_ENABLED | CMD_MIDWORD | CMD_TYPOS | CMD_YO => {
             {
                 let mut e = s.engine();
                 match cmd {
                     CMD_ENABLED => e.settings.enabled = !e.settings.enabled,
+                    CMD_MIDWORD => e.settings.midword = !e.settings.midword,
                     CMD_TYPOS => e.settings.typos = !e.settings.typos,
                     _ => e.settings.yo = !e.settings.yo,
                 }
@@ -522,6 +528,7 @@ fn refresh_settings() {
         (e.settings.clone(), e.layouts.clone())
     };
     set_check(ID_ENABLED, st.enabled);
+    set_check(ID_MIDWORD, st.midword);
     set_check(ID_TYPOS, st.typos);
     set_check(ID_YO, st.yo);
     set_check(ID_AUTOSTART, sys::autostart_enabled());
@@ -550,23 +557,24 @@ fn build_settings(hwnd: HWND) {
 
     // Left column.
     ctl(hwnd, "STATIC", "", st, 0, ID_STATUS, 16, 10, 380, 52);
-    ctl(hwnd, "BUTTON", "Автоматически", BS_GROUPBOX_, 0, -1, 16, 66, 380, 100);
+    ctl(hwnd, "BUTTON", "Автоматически", BS_GROUPBOX_, 0, -1, 16, 66, 380, 124);
     ctl(hwnd, "BUTTON", "Переключать раскладку (ghbdtn → привет)", CHECK, 0, ID_ENABLED, 28, 86, 360, 22);
-    ctl(hwnd, "BUTTON", "Исправлять опечатки (превет → привет)", CHECK, 0, ID_TYPOS, 28, 110, 360, 22);
-    ctl(hwnd, "BUTTON", "Ставить ё (еще → ещё)", CHECK, 0, ID_YO, 28, 134, 360, 22);
+    ctl(hwnd, "BUTTON", "Менять во время набора (ghbd → прив…)", CHECK, 0, ID_MIDWORD, 44, 110, 344, 22);
+    ctl(hwnd, "BUTTON", "Исправлять опечатки (превет → привет)", CHECK, 0, ID_TYPOS, 28, 134, 360, 22);
+    ctl(hwnd, "BUTTON", "Ставить ё (еще → ещё)", CHECK, 0, ID_YO, 28, 158, 360, 22);
 
-    ctl(hwnd, "BUTTON", "Клавиши", BS_GROUPBOX_, 0, -1, 16, 174, 380, 84);
-    ctl(hwnd, "STATIC", "⇧⇧ (дважды Shift): отменить замену / перевести последнее слово", st, 0, -1, 28, 194, 360, 34);
-    ctl(hwnd, "STATIC", "Перевод выделенного:", st, 0, -1, 28, 229, 160, 20);
-    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_HOTKEY, 196, 225, 188, 200);
+    ctl(hwnd, "BUTTON", "Клавиши", BS_GROUPBOX_, 0, -1, 16, 198, 380, 84);
+    ctl(hwnd, "STATIC", "⇧⇧ (дважды Shift): отменить замену / перевести последнее слово", st, 0, -1, 28, 218, 360, 34);
+    ctl(hwnd, "STATIC", "Перевод выделенного:", st, 0, -1, 28, 253, 160, 20);
+    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_HOTKEY, 196, 249, 188, 200);
 
-    ctl(hwnd, "BUTTON", "Звуки", BS_GROUPBOX_, 0, -1, 16, 266, 380, 84);
-    ctl(hwnd, "STATIC", "При переключении:", st, 0, -1, 28, 290, 160, 20);
-    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_SND_SWITCH, 196, 286, 188, 200);
-    ctl(hwnd, "STATIC", "При исправлении и ё:", st, 0, -1, 28, 320, 160, 20);
-    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_SND_FIX, 196, 316, 188, 200);
+    ctl(hwnd, "BUTTON", "Звуки", BS_GROUPBOX_, 0, -1, 16, 290, 380, 84);
+    ctl(hwnd, "STATIC", "При переключении:", st, 0, -1, 28, 314, 160, 20);
+    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_SND_SWITCH, 196, 310, 188, 200);
+    ctl(hwnd, "STATIC", "При исправлении и ё:", st, 0, -1, 28, 344, 160, 20);
+    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_SND_FIX, 196, 340, 188, 200);
 
-    ctl(hwnd, "BUTTON", "Обучение", BS_GROUPBOX_, 0, -1, 16, 358, 380, 128);
+    ctl(hwnd, "BUTTON", "Обучение", BS_GROUPBOX_, 0, -1, 16, 382, 380, 104);
     ctl(
         hwnd,
         "STATIC",
@@ -575,9 +583,9 @@ fn build_settings(hwnd: HWND) {
         0,
         -1,
         28,
-        378,
+        402,
         360,
-        100,
+        78,
     );
     ctl(hwnd, "BUTTON", "Запускать при входе в Windows", CHECK, 0, ID_AUTOSTART, 16, 496, 380, 22);
     ctl(hwnd, "BUTTON", "Проверять обновления (раз в день спрашивает GitHub номер версии)", CHECK, 0, ID_UPDATES, 16, 522, 788, 22);
@@ -614,9 +622,10 @@ fn on_settings_command(id: i32, code: u32) {
     let s = shared();
     let mut changed = true;
     match (id, code) {
-        (ID_ENABLED | ID_TYPOS | ID_YO, BN_CLICKED) => {
+        (ID_ENABLED | ID_MIDWORD | ID_TYPOS | ID_YO, BN_CLICKED) => {
             let mut e = s.engine();
             e.settings.enabled = checked(ID_ENABLED);
+            e.settings.midword = checked(ID_MIDWORD);
             e.settings.typos = checked(ID_TYPOS);
             e.settings.yo = checked(ID_YO);
             e.reset();

@@ -2,7 +2,7 @@
 //! The same cases as the macOS self-test (`SelfTest` in Sources/main.swift),
 //! plus engine flows: ⇧⇧ undo, ⇧⇧ convert, learning by retyping, the selection hotkey.
 
-use raskladka_core::detector::{convert_text, cycle_text, decide, learn_always_key, pick_target, typo_fix, word_key, Spellers};
+use raskladka_core::detector::{convert_text, cycle_text, decide, learn_always_key, midword, pick_target, typo_fix, word_key, Spellers};
 use raskladka_core::engine::{Action, Ctx, Engine, KeyPress, Mods, Sound};
 use raskladka_core::layout::{keys, Lang, Layout, Layouts, US};
 use raskladka_core::settings::{AppMode, SelectionHotkey, Settings};
@@ -355,6 +355,11 @@ impl Sim {
     }
 }
 
+/// Settings without changes while typing: the flows that end at the space.
+fn classic() -> Settings {
+    Settings { midword: false, ..Settings::default() }
+}
+
 fn replace(delete: usize, text: &str, text_layout: Lang, resend: Option<u16>, switch_to: Option<Lang>) -> Action {
     Action::Replace {
         delete,
@@ -362,12 +367,23 @@ fn replace(delete: usize, text: &str, text_layout: Lang, resend: Option<u16>, sw
         text_layout,
         resend: resend.map(|k| KeyPress { key: k, mods: Mods::default(), caps: false }),
         switch_to,
+        swallowed: None,
+    }
+}
+
+/// A change while typing: like `replace`, plus the swallowed key's text in `from`.
+fn mid(delete: usize, text: &str, to: Lang, from: Lang, key: &str) -> Action {
+    match replace(delete, text, to, None, Some(to)) {
+        Action::Replace { delete, text, text_layout, resend, switch_to, .. } => {
+            Action::Replace { delete, text, text_layout, resend, switch_to, swallowed: Some((from, key.into())) }
+        }
+        _ => unreachable!(),
     }
 }
 
 #[test]
 fn engine_converts_on_space_and_switches() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     assert!(s.type_str("ghbdtn").is_empty());
     let a = s.key(keys::SPACE);
     assert_eq!(a, vec![replace(6, "привет", Lang::Ru, Some(keys::SPACE), Some(Lang::Ru)), Action::Sound(Sound::Switch)]);
@@ -379,7 +395,7 @@ fn engine_converts_on_space_and_switches() {
 
 #[test]
 fn engine_double_shift_undo_learns_never() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.type_str("ghbdtn");
     s.key(keys::SPACE);
     assert!(s.shift_tap().is_empty());
@@ -394,7 +410,7 @@ fn engine_double_shift_undo_learns_never() {
 
 #[test]
 fn engine_double_shift_converts_last_word_and_learns_always() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.type_str("zzxx");
     assert!(s.key(keys::SPACE).is_empty());
     s.shift_tap();
@@ -411,7 +427,7 @@ fn engine_double_shift_converts_last_word_and_learns_always() {
 
 #[test]
 fn engine_double_shift_mid_word() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.type_str("ghb");
     s.shift_tap();
     let a = s.shift_tap();
@@ -423,7 +439,7 @@ fn engine_double_shift_mid_word() {
 
 #[test]
 fn engine_double_shift_with_nothing_switches() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.shift_tap();
     assert_eq!(s.shift_tap(), vec![Action::Switch(Lang::Ru)]);
     // Slow taps do nothing.
@@ -434,7 +450,7 @@ fn engine_double_shift_with_nothing_switches() {
 
 #[test]
 fn engine_learns_by_erase_and_retype() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.type_str("ghbdtn");
     s.key(keys::SPACE); // -> "привет ", layout RU
     for _ in 0..7 {
@@ -448,7 +464,7 @@ fn engine_learns_by_erase_and_retype() {
 
 #[test]
 fn engine_partial_erase_does_not_learn() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.type_str("ghbdtn");
     s.key(keys::SPACE);
     for _ in 0..3 {
@@ -462,7 +478,7 @@ fn engine_partial_erase_does_not_learn() {
 
 #[test]
 fn engine_yo_and_typos() {
-    let mut s = Sim::new(Settings { typos: true, ..Settings::default() });
+    let mut s = Sim::new(Settings { typos: true, ..classic() });
     s.lang = Lang::Ru;
     s.type_str("еще");
     assert_eq!(s.key(keys::SPACE), vec![replace(3, "ещё", Lang::Ru, Some(keys::SPACE), None), Action::Sound(Sound::Fix)]);
@@ -476,7 +492,7 @@ fn engine_yo_and_typos() {
 
 #[test]
 fn engine_modes() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.mode = AppMode::Manual;
     s.type_str("ghbdtn");
     assert!(s.key(keys::SPACE).is_empty(), "manual mode: no automatic change");
@@ -505,7 +521,7 @@ fn engine_selection_hotkey() {
 
 #[test]
 fn engine_shortcuts_and_digits_left_alone() {
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.type_str("ghb");
     s.t += 0.1;
     let r = s.e.key_down(&s.ctx(), KeyPress { key: 46, mods: Mods { ctrl: true, ..Mods::default() }, caps: false });
@@ -520,7 +536,7 @@ fn engine_shortcuts_and_digits_left_alone() {
 fn engine_require_typeable() {
     // "'nj" -> "это": typeable in Russian. A Russian word ending in a character the
     // English layout lacks would be skipped on Linux.
-    let mut s = Sim::new(Settings::default());
+    let mut s = Sim::new(classic());
     s.e.require_typeable = true;
     s.type_str("'nj");
     assert_eq!(s.key(keys::SPACE)[0], replace(3, "это", Lang::Ru, Some(keys::SPACE), Some(Lang::Ru)));
@@ -539,7 +555,7 @@ fn caps_lock_flips_letters_only() {
 #[test]
 fn settings_roundtrip_and_words() {
     use raskladka_core::settings::{add_word, word_entries, WordKind};
-    let mut st = Settings::with_defaults(&["Code.exe"], SelectionHotkey::CtrlShift, "a", "b");
+    let mut st = Settings::with_defaults(&["Code.exe"], SelectionHotkey::CtrlShift);
     assert_eq!(st.mode(Some("code.exe")), AppMode::Off);
     assert_eq!(st.mode(Some("notepad.exe")), AppMode::Full);
     add_word(&mut st, "ghbdtn", WordKind::Never);
@@ -560,4 +576,116 @@ fn icon_renders() {
     let px = render(32, Some(Lang::Ru), IconState::Active);
     assert_eq!(px.len(), 32 * 32 * 4);
     assert!(px.chunks(4).any(|p| p == [0xFF, 0xFF, 0xFF, 0xFF]));
+}
+
+/// Changes while typing: which first letters give the word away (both directions), and
+/// which are left for the space (real words, abbreviations, names, quotes, learned words).
+#[test]
+fn midword_detection() {
+    let sp = speller();
+    let ls = layouts();
+    let st = Settings::default();
+    let cases: &[(&str, Lang, Option<&str>)] = &[
+        // Typed in the wrong layout: caught from the 4th letter.
+        ("ghbd", En, Some("прив")), ("Ghbd", En, Some("Прив")), ("cgfc", En, Some("спас")), ("ntrc", En, Some("текс")),
+        ("ghb", En, None), // 3 letters: too early
+        ("rjnjh", En, Some("котор")), ("vjkjl", En, Some("молод")),
+        ("cnjk", En, Some("стол")),
+        ("руддщ", Ru, None), // "руд" + ending could still be Russian: left for the space
+        ("цщкдв", Ru, Some("world")), ("сщьз", Ru, Some("comp")), ("ызщк", Ru, Some("spor")),
+        ("еру", Ru, None),
+        // Typed right: left alone.
+        ("hello", En, None), ("world", En, None), ("unhap", En, None), ("entri", En, None), ("cats", En, None),
+        ("привет", Ru, None), ("ручна", Ru, None), ("туплю", Ru, None), ("удалос", Ru, None), ("прямог", Ru, None),
+        // Abbreviations and quotes.
+        ("DSVC", En, None), ("НДСУ", Ru, None), ("'hel", En, None),
+    ];
+    let mut failed = vec![];
+    for (text, lang, expected) in cases {
+        let strokes = ls.get(*lang).strokes_for(text).unwrap_or_else(|| panic!("{text} not typeable"));
+        check(&mut failed, &format!("{text} [{}]", lang.code()), midword(sp.as_ref(), &st, &ls, &strokes, *lang).map(|r| r.0), *expected);
+    }
+    // Learned: the whole word, or its first letters.
+    let ghbd = ls.get(En).strokes_for("ghbd").unwrap();
+    for key in ["en:ghbdtn", "mid:en:ghbd"] {
+        let mut st = Settings::default();
+        st.never.insert(key.into());
+        check(&mut failed, &format!("ghbd, never {key}"), midword(sp.as_ref(), &st, &ls, &ghbd, En).map(|r| r.0), None);
+    }
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+#[test]
+fn engine_changes_while_typing() {
+    let mut s = Sim::new(Settings::default());
+    assert!(s.type_str("ghb").is_empty());
+    // The 4th key gives it away: it is swallowed and typed with the change.
+    let a = s.type_str("d");
+    assert_eq!(a, vec![mid(3, "прив", Ru, En, "d"), Action::Sound(Sound::Switch)]);
+    assert_eq!(s.lang, Ru);
+    // The rest is typed in Russian; nothing more happens at the space.
+    assert!(s.type_str("ет").is_empty());
+    assert!(s.key(keys::SPACE).is_empty());
+    // ⇧⇧ right after the space undoes it, and the word is learned.
+    s.shift_tap();
+    assert_eq!(s.shift_tap(), vec![replace(7, "ghbdtn ", En, None, Some(En))]);
+    assert!(s.e.settings.never.contains("en:ghbdtn"));
+    // Next time neither the typing nor the space changes it.
+    assert!(s.type_str("ghbdtn").is_empty());
+    assert!(s.key(keys::SPACE).is_empty());
+}
+
+#[test]
+fn engine_undo_while_typing() {
+    let mut s = Sim::new(Settings::default());
+    s.type_str("ghbd");
+    assert_eq!(s.lang, Ru);
+    // ⇧⇧ before the word ends: back to English, first letters learned.
+    s.shift_tap();
+    assert_eq!(s.shift_tap(), vec![replace(4, "ghbd", En, None, Some(En))]);
+    assert!(s.e.settings.never.contains("mid:en:ghbd"));
+    assert!(s.type_str("xyz").is_empty());
+    s.key(keys::SPACE);
+    assert!(s.type_str("ghbd").is_empty());
+}
+
+#[test]
+fn engine_learns_while_typing_by_erase_and_retype() {
+    let mut s = Sim::new(Settings::default());
+    s.type_str("ghbd"); // -> "прив", Russian
+    for _ in 0..4 {
+        s.key(keys::BACKSPACE);
+    }
+    s.lang = En; // switched back by hand
+    assert!(s.type_str("ghbd").is_empty());
+    assert!(s.e.settings.never.contains("mid:en:ghbd"));
+}
+
+#[test]
+fn engine_while_typing_respects_setting_and_modes() {
+    let mut s = Sim::new(Settings { midword: false, ..Settings::default() });
+    assert!(s.type_str("ghbd").is_empty());
+    let mut s = Sim::new(Settings::default());
+    s.mode = AppMode::Manual;
+    assert!(s.type_str("ghbd").is_empty());
+}
+
+#[test]
+fn builtin_sounds() {
+    use raskladka_core::sound::{normalize, wav, DEFAULT_FIX, DEFAULT_SWITCH, SOUNDS};
+    for (id, _) in SOUNDS {
+        let w = wav(id).unwrap();
+        assert!(w.starts_with(b"RIFF") && &w[8..16] == b"WAVEfmt " && w.len() > 1000, "{id}");
+    }
+    assert_eq!(normalize("Tink", DEFAULT_SWITCH), "click");
+    assert_eq!(normalize("", DEFAULT_FIX), "");
+    assert_eq!(normalize("pop", DEFAULT_FIX), "pop");
+    // Old settings with system sound names load with the built-in defaults.
+    let dir = std::env::temp_dir().join(format!("raskladka-snd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    std::fs::write(&path, r#"{"switch_sound":"audio-volume-change","fix_sound":""}"#).unwrap();
+    let st = Settings::load(&path, Settings::default());
+    assert_eq!((st.switch_sound.as_str(), st.fix_sound.as_str(), st.midword), ("click", "", true));
+    std::fs::remove_dir_all(dir).ok();
 }

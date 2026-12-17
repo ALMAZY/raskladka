@@ -15,6 +15,12 @@ pub trait Speller: Send + Sync {
     fn has(&self, lang: Lang) -> bool {
         lang == Lang::En || lang == Lang::Ru
     }
+    /// Can a word of `lang` begin with `prefix` (lower case)? `strict`: only if a form of a
+    /// word does; otherwise also a stem followed by any ending. None if this speller cannot
+    /// tell: then the language takes no part in changes while typing.
+    fn starts_word(&self, _prefix: &str, _lang: Lang, _strict: bool) -> Option<bool> {
+        None
+    }
 }
 
 /// Several spellers: for each language the first that has it answers.
@@ -36,12 +42,91 @@ impl Speller for Spellers {
     fn has(&self, lang: Lang) -> bool {
         self.for_lang(lang).is_some()
     }
+    fn starts_word(&self, prefix: &str, lang: Lang, strict: bool) -> Option<bool> {
+        self.for_lang(lang).and_then(|s| s.starts_word(prefix, lang, strict))
+    }
+}
+
+/// Word beginnings from a Hunspell dictionary, to tell whether some letters can begin a
+/// word. Hunspell lists stems and builds the other forms from the affix file: endings, some
+/// of which first cut letters off the stem ("ручной" -> "ручн" + "ая"), and in English also
+/// prefixes ("un" + "happy"). So the list holds every stem, every stem with its prefixes,
+/// and every stem with its cut letters removed, lower case and sorted.
+pub struct Prefixes {
+    starts: Vec<String>,
+}
+
+impl Prefixes {
+    pub fn from_hunspell(aff: &str, dic: &str) -> Self {
+        // "PFX U   0     un   ." and "SFX L   ой    ая   ой": flag, cut, added, condition.
+        let mut pfx: Vec<(char, &str)> = Vec::new();
+        let mut cuts: Vec<(char, &str)> = Vec::new();
+        for line in aff.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 5 {
+                continue;
+            }
+            let Some(flag) = f[1].chars().next() else { continue };
+            match f[0] {
+                "PFX" if f[2] == "0" && f[4] == "." => pfx.push((flag, f[3])),
+                "SFX" if f[2] != "0" => cuts.push((flag, f[2])),
+                _ => {}
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut starts = Vec::new();
+        for line in dic.lines().skip(1) {
+            let entry = line.split_whitespace().next().unwrap_or("");
+            let (word, flags) = entry.split_once('/').unwrap_or((entry, ""));
+            if word.is_empty() {
+                continue;
+            }
+            let lower = word.to_lowercase();
+            for (flag, p) in &pfx {
+                if flags.contains(*flag) {
+                    starts.push(format!("{p}{lower}"));
+                }
+            }
+            for (flag, cut) in &cuts {
+                if flags.contains(*flag) {
+                    if let Some(base) = lower.strip_suffix(cut) {
+                        if base.chars().count() >= 2 {
+                            starts.push(base.to_string());
+                        }
+                    }
+                }
+            }
+            starts.push(lower);
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        Prefixes { starts }
+    }
+
+    /// True if some form of a dictionary word begins with `p` (lower case).
+    pub fn begins(&self, p: &str) -> bool {
+        let i = self.starts.partition_point(|w| w.as_str() < p);
+        self.starts.get(i).is_some_and(|w| w.starts_with(p))
+    }
+
+    /// `begins`, or `p` is a stem of 3+ letters followed by more letters: an ending the
+    /// dictionary builds ("cats", "столами"). Lenient: for "could this still be a word".
+    pub fn may_begin(&self, p: &str) -> bool {
+        if self.begins(p) {
+            return true;
+        }
+        let cuts: Vec<usize> = p.char_indices().map(|(i, _)| i).skip(3).collect();
+        cuts.iter().any(|&c| self.starts.binary_search_by(|w| w.as_str().cmp(&p[..c])).is_ok())
+    }
 }
 
 /// Hunspell en_US + ru_RU dictionaries, compiled into the binary.
 pub struct Hunspell {
     en: spellbook::Dictionary,
     ru: spellbook::Dictionary,
+    en_prefixes: Prefixes,
+    ru_prefixes: Prefixes,
 }
 
 const EN_AFF: &str = include_str!("../../vendor/hunspell/en_US/en_US.aff");
@@ -52,12 +137,18 @@ const RU_DIC: &str = include_str!("../../vendor/hunspell/ru_RU/ru_RU.dic");
 impl Hunspell {
     /// Parses the bundled dictionaries (a fraction of a second; do it off the input thread).
     pub fn bundled() -> Self {
-        let (en, ru) = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let en = s.spawn(|| spellbook::Dictionary::new(EN_AFF, EN_DIC).expect("en_US dictionary"));
             let ru = s.spawn(|| spellbook::Dictionary::new(RU_AFF, RU_DIC).expect("ru_RU dictionary"));
-            (en.join().unwrap(), ru.join().unwrap())
-        });
-        Hunspell { en, ru }
+            let en_prefixes = s.spawn(|| Prefixes::from_hunspell(EN_AFF, EN_DIC));
+            let ru_prefixes = Prefixes::from_hunspell(RU_AFF, RU_DIC);
+            Hunspell {
+                en: en.join().unwrap(),
+                ru: ru.join().unwrap(),
+                en_prefixes: en_prefixes.join().unwrap(),
+                ru_prefixes,
+            }
+        })
     }
     fn dict(&self, lang: Lang) -> Option<&spellbook::Dictionary> {
         match lang {
@@ -78,6 +169,14 @@ impl Speller for Hunspell {
             d.suggest(word, &mut out);
         }
         out
+    }
+    fn starts_word(&self, prefix: &str, lang: Lang, strict: bool) -> Option<bool> {
+        let p = match lang {
+            Lang::En => &self.en_prefixes,
+            Lang::Ru => &self.ru_prefixes,
+            _ => return None,
+        };
+        Some(if strict { p.begins(prefix) } else { p.may_begin(prefix) })
     }
 }
 
@@ -261,6 +360,61 @@ pub fn pick_target(sp: Option<&dyn Speller>, layouts: &Layouts, strokes: &[Strok
     let others = layouts.others(from);
     sp.and_then(|sp| others.iter().copied().filter(|to| sp.has(*to)).find(|to| word_in(sp, layouts, strokes, from, *to).is_some()))
         .or_else(|| others.first().copied())
+}
+
+/// Changes while typing look at the first `MID_MIN`..=`MID_MAX` letters of a word.
+pub const MID_MIN: usize = 4;
+pub const MID_MAX: usize = 6;
+
+/// Learned key "do not change these first letters while typing": "mid:en:ghb".
+pub fn mid_key(lang: Lang, typed: &str) -> String {
+    format!("mid:{}:{}", lang.code(), typed.to_lowercase())
+}
+
+/// While a word is typed: if its first letters cannot begin a word in `from` but begin one
+/// in another layout's language, it is being typed in the wrong layout. Returns those
+/// letters retyped for that layout, and its language. Only languages whose word beginnings
+/// the speller knows take part (the built-in English and Russian).
+pub fn midword(sp: &dyn Speller, settings: &Settings, layouts: &Layouts, strokes: &[Stroke], from: Lang) -> Option<(String, Lang)> {
+    if !(MID_MIN..=MID_MAX).contains(&strokes.len()) {
+        return None;
+    }
+    let src = layouts.get(from);
+    let typed = src.text(strokes);
+    let lower = typed.to_lowercase();
+    // A word starts with a letter; a quote or bracket first may just be punctuation.
+    if !typed.chars().next().is_some_and(|c| c.is_alphabetic() && from.in_script(c)) {
+        return None;
+    }
+    // Capitals only: an abbreviation ("DSV", "НДС"), checked after the space instead.
+    if typed.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase) {
+        return None;
+    }
+    // Learned: these first letters stay, or a word starting with them stays.
+    let chars: Vec<char> = lower.chars().collect();
+    if (MID_MIN..=chars.len()).any(|k| settings.never.contains(&mid_key(from, &chars[..k].iter().collect::<String>()))) {
+        return None;
+    }
+    let own = format!("{}:", from.code());
+    if settings.never.iter().any(|k| k.strip_prefix(&own).is_some_and(|w| w.starts_with(&lower))) {
+        return None;
+    }
+    // Letters (and an apostrophe) only: then ask whether a word can begin like this. Another
+    // key (a bracket, a comma) inside a word cannot be the current language.
+    if typed.chars().all(|c| (c.is_alphabetic() && from.in_script(c)) || "'’".contains(c)) {
+        if sp.starts_word(&lower, from, false) != Some(false) || is_word(sp, &typed, from, false) {
+            return None;
+        }
+    } else if sp.starts_word("", from, false).is_none() {
+        return None;
+    }
+    layouts.others(from).into_iter().find_map(|to| {
+        let alt = layouts.get(to).text(strokes);
+        let ok = alt != typed
+            && alt.chars().all(|c| c.is_alphabetic() && to.in_script(c))
+            && sp.starts_word(&alt.to_lowercase(), to, true) == Some(true);
+        ok.then_some((alt, to))
+    })
 }
 
 /// Optimal string alignment distance (Levenshtein + adjacent transposition).

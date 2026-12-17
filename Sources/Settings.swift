@@ -40,6 +40,9 @@ struct GeneralTab: View {
             }
             Section("Автоматически") {
                 Toggle("Переключать раскладку (ghbdtn → привет)", isOn: $store.enabled)
+                Toggle("Менять во время набора (ghbd → прив…)", isOn: $store.midword)
+                    .disabled(!store.enabled)
+                    .padding(.leading, 20)
                 Toggle("Исправлять опечатки (превет → привет)", isOn: $store.typos)
                 Toggle("Ставить ё (еще → ещё)", isOn: $store.yo)
             }
@@ -71,7 +74,6 @@ struct GeneralTab: View {
 
 struct SoundsTab: View {
     @ObservedObject var store: Store
-    let sounds = Store.systemSounds
 
     var body: some View {
         Form {
@@ -85,7 +87,7 @@ struct SoundsTab: View {
         HStack {
             Picker(title, selection: value) {
                 Text("Без звука").tag("")
-                ForEach(sounds, id: \.self) { Text($0).tag($0) }
+                ForEach(Store.sounds, id: \.id) { Text($0.title).tag($0.id) }
             }
             Button { store.play(value.wrappedValue) } label: { Image(systemName: "play.fill") }
                 .disabled(value.wrappedValue.isEmpty)

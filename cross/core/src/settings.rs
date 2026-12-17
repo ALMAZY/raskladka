@@ -54,9 +54,11 @@ impl SelectionHotkey {
 pub struct Settings {
     /// Automatic layout switching.
     pub enabled: bool,
+    /// Change a word while it is typed, from its first letters (see `detector::midword`).
+    pub midword: bool,
     pub typos: bool,
     pub yo: bool,
-    /// Sound names (platform specific); "" = silent.
+    /// Built-in sound ids (`sound::SOUNDS`); "" = silent.
     pub switch_sound: String,
     pub fix_sound: String,
     pub selection_hotkey: SelectionHotkey,
@@ -77,10 +79,11 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             enabled: true,
+            midword: true,
             typos: false,
             yo: true,
-            switch_sound: String::new(),
-            fix_sound: String::new(),
+            switch_sound: crate::sound::DEFAULT_SWITCH.into(),
+            fix_sound: crate::sound::DEFAULT_FIX.into(),
             selection_hotkey: SelectionHotkey::CtrlShift,
             app_modes: BTreeMap::new(),
             never: BTreeSet::new(),
@@ -93,12 +96,10 @@ impl Default for Settings {
 
 impl Settings {
     /// Defaults for a platform: programs switched off and the selection hotkey.
-    pub fn with_defaults(off: &[&str], hotkey: SelectionHotkey, switch_sound: &str, fix_sound: &str) -> Self {
+    pub fn with_defaults(off: &[&str], hotkey: SelectionHotkey) -> Self {
         Settings {
             app_modes: off.iter().map(|a| (a.to_lowercase(), AppMode::Off)).collect(),
             selection_hotkey: hotkey,
-            switch_sound: switch_sound.into(),
-            fix_sound: fix_sound.into(),
             ..Settings::default()
         }
     }
@@ -123,6 +124,13 @@ impl Settings {
         }
     }
 
+    /// Older versions stored system sound names: those become the built-in defaults.
+    fn builtin_sounds(mut self) -> Self {
+        self.switch_sound = crate::sound::normalize(&self.switch_sound, crate::sound::DEFAULT_SWITCH);
+        self.fix_sound = crate::sound::normalize(&self.fix_sound, crate::sound::DEFAULT_FIX);
+        self
+    }
+
     pub fn learn_never(&mut self, key: &str) {
         self.always.remove(key);
         self.never.insert(key.to_string());
@@ -136,7 +144,7 @@ impl Settings {
     /// Loads settings; a missing or broken file gives `defaults`.
     pub fn load(path: &Path, defaults: Settings) -> Settings {
         match std::fs::read_to_string(path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or(defaults),
+            Ok(s) => serde_json::from_str::<Settings>(&s).map(Settings::builtin_sounds).unwrap_or(defaults),
             Err(_) => defaults,
         }
     }
@@ -189,6 +197,21 @@ pub struct WordEntry {
 pub fn word_entries(s: &Settings, layouts: &crate::layout::Layouts) -> Vec<WordEntry> {
     let entry = |key: &String, always: bool| {
         let (prefix, word) = key.split_once(':').unwrap_or(("", key.as_str()));
+        if prefix == "mid" {
+            // "mid:en:ghb": first letters left alone while typing.
+            let (from, start) = word.split_once(':').unwrap_or(("en", word));
+            let from = Lang::new(from).unwrap_or(Lang::En);
+            let conv = crate::detector::plain_target(layouts, from)
+                .zip(layouts.find(from))
+                .and_then(|(to, src)| src.strokes_for(start).map(|st| layouts.get(to).text(&st)))
+                .unwrap_or_default();
+            return WordEntry {
+                key: key.clone(),
+                word: format!("{start}…"),
+                kind: WordKind::Never,
+                detail: format!("не менять при наборе ({conv}…)"),
+            };
+        }
         let (kind, detail) = match prefix {
             "fix" => (WordKind::NoFix, "не исправлять опечатку".to_string()),
             "yo" => (WordKind::NoYo, "не ставить ё".to_string()),

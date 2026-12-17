@@ -29,9 +29,11 @@ final class Store: ObservableObject {
 
     /// Automatic layout switching.
     @Published var enabled: Bool { didSet { d.set(enabled, forKey: "enabled") } }
+    /// Change a word while it is typed, from its first letters.
+    @Published var midword: Bool { didSet { d.set(midword, forKey: "midword") } }
     @Published var typos: Bool { didSet { d.set(typos, forKey: "typos") } }
     @Published var yo: Bool { didSet { d.set(yo, forKey: "yo") } }
-    /// System sound names; "" = silent.
+    /// Built-in sound ids (`Store.sounds`); "" = silent.
     @Published var switchSound: String { didSet { d.set(switchSound, forKey: "switchSound") } }
     @Published var fixSound: String { didSet { d.set(fixSound, forKey: "fixSound") } }
     /// bundle id -> AppMode raw value. Apps not listed run in .full.
@@ -46,10 +48,12 @@ final class Store: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         d = defaults
         enabled = d.object(forKey: "enabled") as? Bool ?? true
+        midword = d.object(forKey: "midword") as? Bool ?? true
         typos = d.object(forKey: "typos") as? Bool ?? false
         yo = d.object(forKey: "yo") as? Bool ?? true
-        switchSound = d.string(forKey: "switchSound") ?? "Tink"
-        fixSound = d.string(forKey: "fixSound") ?? "Pop"
+        // Older versions stored system sound names: those become the built-in defaults.
+        switchSound = Store.builtin(d.string(forKey: "switchSound"), "click")
+        fixSound = Store.builtin(d.string(forKey: "fixSound"), "drop")
         checkUpdates = d.object(forKey: "checkUpdates") as? Bool ?? true
         never = Set(d.stringArray(forKey: "never") ?? [])
         always = Set(d.stringArray(forKey: "always") ?? [])
@@ -75,14 +79,27 @@ final class Store: ObservableObject {
     func learnNever(_ key: String) { always.remove(key); never.insert(key) }
     func learnAlways(_ key: String) { never.remove(key); always.insert(key) }
 
-    func play(_ name: String) {
-        guard !name.isEmpty else { return }
-        NSSound(named: NSSound.Name(name))?.play()
+    /// The built-in sounds (sounds/*.wav, made by cross/core/examples/make_sounds.rs): (id, title).
+    static let sounds: [(id: String, title: String)] = [
+        ("click", "Щелчок"), ("tick", "Тик"), ("drop", "Капля"),
+        ("pop", "Пузырь"), ("soft", "Мягкий"), ("chime", "Колокольчик"),
+    ]
+
+    static func builtin(_ stored: String?, _ fallback: String) -> String {
+        guard let stored else { return fallback }
+        return stored.isEmpty || sounds.contains { $0.id == stored } ? stored : fallback
     }
 
-    static var systemSounds: [String] {
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: "/System/Library/Sounds")) ?? []
-        return files.map { ($0 as NSString).deletingPathExtension }.sorted()
+    private var loaded: [String: NSSound] = [:]
+
+    func play(_ name: String) {
+        guard !name.isEmpty else { return }
+        if loaded[name] == nil, let url = Bundle.main.url(forResource: name, withExtension: "wav") {
+            loaded[name] = NSSound(contentsOf: url, byReference: false)
+        }
+        guard let s = loaded[name] else { return }
+        s.stop()
+        s.play()
     }
 }
 
@@ -101,11 +118,37 @@ final class Detector {
     /// Languages of the spell checker: "en", "en_GB", "ru", "de"...
     private let available: Set<String>
 
+    /// Word beginnings of the bundled English and Russian dictionaries, for changes while
+    /// typing. Loaded in the background (about a second); empty until then.
+    private(set) var prefixes: [String: Prefixes] = [:]
+
     init(store: Store) {
         self.store = store
         available = Set(NSSpellChecker.shared.availableLanguages.map { Layouts.langCode($0) })
         _ = isWord("warmup", lang: "en")
         _ = isWord("прогрев", lang: "ru")
+    }
+
+    /// Loads the word beginnings: `wait` for the self-test, otherwise in the background.
+    func loadPrefixes(wait: Bool = false) {
+        let load = { () -> [String: Prefixes] in
+            var p: [String: Prefixes] = [:]
+            for lang in ["en", "ru"] { p[lang] = Prefixes.bundled(lang) }
+            return p
+        }
+        if wait { prefixes = load(); return }
+        DispatchQueue.global(qos: .utility).async {
+            let p = load()
+            DispatchQueue.main.async { self.prefixes = p }
+        }
+    }
+
+    /// Can a word of `lang` begin with `p` (lower case)? `strict`: only if a form of a word
+    /// does; otherwise also a stem followed by any ending. nil if there is no dictionary for
+    /// `lang`: then it takes no part in changes while typing.
+    func startsWord(_ p: String, _ lang: String, strict: Bool) -> Bool? {
+        guard let px = prefixes[lang] else { return nil }
+        return strict ? px.begins(p) : px.mayBegin(p)
     }
 
     /// True if the spell checker has `lang`. Without it a language takes no part in the
@@ -254,6 +297,53 @@ final class Detector {
         if isWord(typed, lang: from.lang) { return nil }
         for to in layouts.others(from) where knows(to.lang) {
             if let t = wordIn(strokes, from: from, to: to) { return (t, to) }
+        }
+        return nil
+    }
+
+    /// Changes while typing look at the first `midMin`...`midMax` letters of a word.
+    static let midMin = 4
+    static let midMax = 6
+
+    /// Learned key "do not change these first letters while typing": "mid:en:ghbd".
+    static func midKey(_ lang: String, _ typed: String) -> String { "mid:" + lang + ":" + typed.lowercased() }
+
+    /// While a word is typed: if its first letters cannot begin a word in `from` but begin one
+    /// in another layout's language, it is being typed in the wrong layout. Returns those
+    /// letters retyped for that layout, and the layout. Only English and Russian take part.
+    func midword(_ strokes: [Stroke], from: Layout, layouts: Layouts) -> (String, Layout)? {
+        guard (Detector.midMin...Detector.midMax).contains(strokes.count) else { return nil }
+        let typed = from.text(strokes)
+        let lower = typed.lowercased()
+        // A word starts with a letter; a quote or bracket first may just be punctuation.
+        guard let first = typed.unicodeScalars.first, Detector.isLetter(first), Detector.inScript(first, from.lang) else { return nil }
+        // Capitals only: an abbreviation ("DSV", "НДС"), checked after the space instead.
+        if typed.unicodeScalars.filter(Detector.isLetter).allSatisfy({ CharacterSet.uppercaseLetters.contains($0) }) { return nil }
+        // Learned: these first letters stay, or a word starting with them stays.
+        let chars = Array(lower)
+        if chars.count >= Detector.midMin,
+           (Detector.midMin...chars.count).contains(where: { store.never.contains(Detector.midKey(from.lang, String(chars[0..<$0]))) }) {
+            return nil
+        }
+        let own = from.lang + ":"
+        if store.never.contains(where: { $0.hasPrefix(own) && $0.dropFirst(own.count).hasPrefix(lower) }) { return nil }
+        // Letters (and an apostrophe) only: then ask whether a word can begin like this. Another
+        // key (a bracket, a comma) inside a word cannot be the current language.
+        let wordLike = typed.unicodeScalars.allSatisfy {
+            (Detector.isLetter($0) && Detector.inScript($0, from.lang)) || "'’".unicodeScalars.contains($0)
+        }
+        if wordLike {
+            if startsWord(lower, from.lang, strict: false) != false || isWord(typed, lang: from.lang) { return nil }
+        } else if prefixes[from.lang] == nil {
+            return nil
+        }
+        for to in layouts.others(from) {
+            let alt = to.text(strokes)
+            if alt != typed,
+               alt.unicodeScalars.allSatisfy({ Detector.isLetter($0) && Detector.inScript($0, to.lang) }),
+               startsWord(alt.lowercased(), to.lang, strict: true) == true {
+                return (alt, to)
+            }
         }
         return nil
     }

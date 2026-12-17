@@ -108,6 +108,16 @@ impl ksni::Tray for Tray {
         );
         items.push(
             CheckmarkItem {
+                label: "Менять во время набора".into(),
+                checked: st.midword,
+                enabled: st.enabled,
+                activate: Box::new(|t| toggle(t, |s| s.midword = !s.midword)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            CheckmarkItem {
                 label: "Исправлять опечатки".into(),
                 checked: st.typos,
                 activate: Box::new(|t| toggle(t, |s| s.typos = !s.typos)),

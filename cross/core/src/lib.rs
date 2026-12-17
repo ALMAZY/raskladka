@@ -7,6 +7,7 @@
 //! - `settings`: settings and learned words (JSON)
 //! - `engine`: the keystroke state machine that front-ends drive
 //! - `icon`: the tray icon picture
+//! - `sound`: the built-in sounds
 //! - `update`: which release is the latest (the only network question Raskladka asks)
 
 pub mod detector;
@@ -14,6 +15,7 @@ pub mod engine;
 pub mod icon;
 pub mod layout;
 pub mod settings;
+pub mod sound;
 pub mod update;
 pub mod yo;
 

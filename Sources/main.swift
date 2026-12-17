@@ -63,6 +63,35 @@ enum SelfTest {
             }
             check("\(text) [\(layout.lang)]", det.decide(strokes, from: layout, layouts: pair)?.0, expected)
         }
+        // Changes while typing: first letters that give the word away (from the 4th), and
+        // what is left for the space (real words, abbreviations, quotes, learned words).
+        det.loadPrefixes(wait: true)
+        let mid: [(String, Layout, String?)] = [
+            ("ghbd", en, "прив"), ("Ghbd", en, "Прив"), ("cgfc", en, "спас"), ("ntrc", en, "текс"), ("ghb", en, nil),
+            ("rjnjh", en, "котор"), ("cnjk", en, "стол"), ("цщкдв", ru, "world"), ("сщьз", ru, "comp"),
+            ("hello", en, nil), ("world", en, nil), ("unhap", en, nil), ("cats", en, nil),
+            ("привет", ru, nil), ("ручна", ru, nil), ("удалос", ru, nil), ("руддщ", ru, nil),
+            ("DSVC", en, nil), ("НДСУ", ru, nil), ("'hel", en, nil),
+        ]
+        for (text, layout, expected) in mid {
+            guard let strokes = layout.strokes(for: text) else {
+                print("SKIP  \(text): not typeable in \(layout.lang)"); continue
+            }
+            check("while typing \(text) [\(layout.lang)]", det.midword(strokes, from: layout, layouts: pair)?.0, expected)
+        }
+        store.learnNever(Detector.midKey("en", "ghbd"))
+        check("while typing, learned mid:en:ghbd", det.midword(en.strokes(for: "ghbd")!, from: en, layouts: pair)?.0, nil)
+        store.never.remove(Detector.midKey("en", "ghbd"))
+        store.learnNever(Detector.key("en", "ghbdtn"))
+        check("while typing, learned en:ghbdtn", det.midword(en.strokes(for: "ghbd")!, from: en, layouts: pair)?.0, nil)
+        store.never.remove(Detector.key("en", "ghbdtn"))
+        for s in Store.sounds {
+            let sound = Bundle.main.url(forResource: s.id, withExtension: "wav").flatMap { NSSound(contentsOf: $0, byReference: false) }
+            check("sound \(s.id)", sound != nil ? "ok" : nil, "ok")
+        }
+        check("old sound name", Store.builtin("Tink", "click"), "click")
+        check("no sound", Store.builtin("", "drop"), "")
+
         // Learning: a "never" word is left alone, an "always" word converts.
         store.learnNever(Detector.key("en", "ghbdtn"))
         check("learned never: ghbdtn", det.decide(en.strokes(for: "ghbdtn")!, from: en, layouts: pair)?.0, nil)
@@ -167,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         yo.load(from: yoDictionaryURL())
+        detector.loadPrefixes()
 
         lastApp = NSWorkspace.shared.frontmostApplication
         engine.frontBundle = lastApp?.bundleIdentifier
@@ -274,6 +304,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let typos = item("Исправлять опечатки", #selector(toggleTypos))
         typos.state = store.typos ? .on : .off
         menu.addItem(typos)
+        let mid = item("Менять во время набора", #selector(toggleMidword))
+        mid.state = store.midword ? .on : .off
+        mid.isEnabled = store.enabled
+        mid.indentationLevel = 1
+        menu.addItem(mid)
         let yoItem = item("Ставить ё", #selector(toggleYo))
         yoItem.state = store.yo ? .on : .off
         menu.addItem(yoItem)
@@ -322,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleEnabled() { store.enabled.toggle(); engine.resetAll(); refreshTitle() }
     @objc func togglePause() { engine.setPaused(!engine.paused); refreshTitle() }
     @objc func toggleTypos() { store.typos.toggle() }
+    @objc func toggleMidword() { store.midword.toggle(); engine.resetAll() }
     @objc func toggleYo() { store.yo.toggle() }
 
     @objc func setCurrentAppMode(_ sender: NSMenuItem) {
