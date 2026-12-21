@@ -181,9 +181,33 @@ final class Detector {
         }
     }
 
+    // The spell checker is a separate macOS service (AppleSpell). When it hangs, every
+    // check waits for its timeout (0.5-1 s) and then says "no mistakes", and typing stalls,
+    // because the checks run while a key is held back. So: two slow checks in a row and the
+    // checks stop (everything counts as a word, nothing is changed) for five minutes, then
+    // one check tries again.
+    private var slowChecks = 0
+    private var spellPausedUntil: TimeInterval = 0
+    /// True while the spell checker is not answering and automatic changes are paused.
+    var spellPaused: Bool { ProcessInfo.processInfo.systemUptime < spellPausedUntil }
+
     private func spell(_ w: String, _ lang: String) -> Bool {
-        sc.checkSpelling(of: w, startingAt: 0, language: lang, wrap: false,
-                         inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        if spellPaused { return true }
+        let start = ProcessInfo.processInfo.systemUptime
+        let ok = sc.checkSpelling(of: w, startingAt: 0, language: lang, wrap: false,
+                                  inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - start > 0.25 {
+            slowChecks += 1
+            if slowChecks >= 2 {
+                spellPausedUntil = now + 300
+                slowChecks = 1 // after the pause one slow check is enough
+                if Engine.debug { Engine.log("spell checker not answering: changes paused for 5 min") }
+            }
+            return true
+        }
+        slowChecks = 0
+        return ok
     }
 
     /// Two-letter strings count as words only if they are listed here. Spell checkers
@@ -360,7 +384,7 @@ final class Detector {
         guard core.count >= 4, core.count <= 30, knows(lang),
               core.unicodeScalars.allSatisfy({ Detector.inScript($0, lang) }),
               !store.never.contains("fix:" + core.lowercased()),
-              !isWord(core, lang: lang, allowNames: true) else { return nil }
+              !isWord(core, lang: lang, allowNames: true), !spellPaused else { return nil }
         let ns = core as NSString
         guard let c = sc.correction(forWordRange: NSRange(location: 0, length: ns.length), in: core,
                                     language: lang, inSpellDocumentWithTag: 0),
