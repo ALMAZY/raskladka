@@ -297,8 +297,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(disabled("На паузе: ничего не меняется"))
             menu.addItem(.separator())
         }
-        if detector.spellPaused {
-            menu.addItem(disabled("Проверка орфографии macOS не отвечает"))
+        if detector.spellStuck {
+            menu.addItem(disabled("Проверка орфографии macOS зависла"))
             menu.addItem(disabled("Замены ждут, через 5 минут попробую снова"))
             menu.addItem(.separator())
         }
