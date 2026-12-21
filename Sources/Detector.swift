@@ -183,13 +183,17 @@ final class Detector {
 
     // The spell checker is a separate macOS service (AppleSpell). When it hangs, every
     // check waits for its timeout (0.5-1 s) and then says "no mistakes", and typing stalls,
-    // because the checks run while a key is held back. So: two slow checks in a row and the
-    // checks stop (everything counts as a word, nothing is changed) for five minutes, then
-    // one check tries again.
+    // because the checks run while a key is held back. Two slow checks in a row: restart the
+    // service (macOS starts it again on the next check) and skip checks for a few seconds.
+    // If it hangs again soon after, skip checks for five minutes: everything counts as a
+    // word, nothing is changed, keys pass at once.
     private var slowChecks = 0
     private var spellPausedUntil: TimeInterval = 0
+    private var lastRestart: TimeInterval = -3600
     /// True while the spell checker is not answering and automatic changes are paused.
     var spellPaused: Bool { ProcessInfo.processInfo.systemUptime < spellPausedUntil }
+    /// True during the long pause (the restart did not help): shown in the menu.
+    var spellStuck: Bool { spellPausedUntil - ProcessInfo.processInfo.systemUptime > 10 }
 
     private func spell(_ w: String, _ lang: String) -> Bool {
         if spellPaused { return true }
@@ -197,17 +201,34 @@ final class Detector {
         let ok = sc.checkSpelling(of: w, startingAt: 0, language: lang, wrap: false,
                                   inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
         let now = ProcessInfo.processInfo.systemUptime
-        if now - start > 0.25 {
-            slowChecks += 1
-            if slowChecks >= 2 {
+        guard now - start > 0.7 else { // a hung check takes about 1 s, a cold start about 0.5 s
+            slowChecks = 0
+            return ok
+        }
+        slowChecks += 1
+        if slowChecks >= 2 {
+            slowChecks = 0
+            if now - lastRestart > 600 {
+                lastRestart = now
+                spellPausedUntil = now + 3
+                Detector.restartSpellService()
+                if Engine.debug { Engine.log("spell checker not answering: restarted it") }
+            } else {
                 spellPausedUntil = now + 300
                 slowChecks = 1 // after the pause one slow check is enough
-                if Engine.debug { Engine.log("spell checker not answering: changes paused for 5 min") }
+                if Engine.debug { Engine.log("spell checker still not answering: changes paused for 5 min") }
             }
-            return true
         }
-        slowChecks = 0
-        return ok
+        return true
+    }
+
+    /// Ends the user's AppleSpell process. It ignores a plain quit when it hangs, so it gets
+    /// SIGKILL; macOS starts a new one as soon as any program checks spelling.
+    static func restartSpellService() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        p.arguments = ["-9", "-x", "-U", String(getuid()), "AppleSpell"]
+        try? p.run()
     }
 
     /// Two-letter strings count as words only if they are listed here. Spell checkers
