@@ -44,9 +44,9 @@ struct AppLang {
         return (p?["TextInputGlobalPropertyPerContextInput"] as? NSNumber)?.boolValue ?? false
     }
 
-    /// "Английский" for "en"; "Не менять" for nil.
+    /// "Английский" for "en"; "Любой" for nil.
     static func title(_ lang: String?) -> String {
-        guard let lang else { return "Не менять" }
+        guard let lang else { return "Любой" }
         let name = Locale(identifier: "ru").localizedString(forLanguageCode: lang) ?? lang
         return name.prefix(1).uppercased() + name.dropFirst()
     }

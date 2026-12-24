@@ -36,7 +36,7 @@ const CMD_UPDATE: usize = 23;
 const CMD_UPDATE_PAGE: usize = 24;
 const CMD_CHECK: usize = 25;
 const CMD_MIDWORD: usize = 26;
-const CMD_APP_LANG: usize = 100; // 100 = none, then + 1 + index in the layouts
+const CMD_APP_LANG: usize = 100; // + index in `app_lang_choices`
 
 // Settings window controls.
 const ID_STATUS: i32 = 100;
@@ -404,7 +404,7 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
     on_timer();
 }
 
-/// The languages a program can start in: "do not change", then the installed ones, then
+/// The languages a program can start in: any (left as it is), then the installed ones, then
 /// the one already set if its layout is gone.
 fn app_lang_choices_of(layouts: Option<&Layouts>, set: Option<Lang>) -> Vec<Option<Lang>> {
     let mut v = vec![None];
@@ -420,7 +420,7 @@ fn app_lang_choices(set: Option<Lang>) -> Vec<Option<Lang>> {
 }
 
 fn app_lang_title(l: Option<Lang>) -> String {
-    l.map_or("Не менять".to_string(), |l| l.title())
+    l.map_or("Любой".to_string(), |l| l.title())
 }
 
 /// Fills the language box for a program and selects its language.

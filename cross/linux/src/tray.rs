@@ -173,7 +173,7 @@ impl ksni::Tray for Tray {
                 .into(),
             );
             let lang = st.app_lang(Some(&app));
-            let title = |l: Option<Lang>| l.map_or("Не менять".to_string(), |l| l.title());
+            let title = |l: Option<Lang>| l.map_or("Любой".to_string(), |l| l.title());
             let choices = [None, Some(Lang::En), Some(Lang::Ru)];
             let app3 = app.clone();
             items.push(

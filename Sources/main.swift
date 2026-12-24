@@ -291,16 +291,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Sets the fixed language of the program in front, or brings back the layout from before.
     func applyAppLang(_ front: String?) {
         guard let front, front != Bundle.main.bundleIdentifier else { return }
+        // With a layout per document macOS sets the document's own one right after the change
+        // of program: look at the layout and set ours after that.
         let perDocument = AppLang.perDocument
-        guard let l = appLang.front(store, layouts, app: front, current: layouts.currentAny(), perDocument: perDocument) else { return }
-        let set = { [weak self] in
-            guard let self, self.lastApp?.bundleIdentifier == front else { return }
+        let apply = { [weak self] in
+            guard let self, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == front || !perDocument,
+                  let l = self.appLang.front(self.store, self.layouts, app: front, current: self.layouts.currentAny(),
+                                             perDocument: perDocument) else { return }
+            if Engine.debug { Engine.log("app language: \(l.lang)") }
             self.layouts.select(l)
             self.engine.resetAll()
             self.refreshTitle()
         }
-        // With a layout per document macOS sets its own right after the change of program.
-        if perDocument { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: set) } else { set() }
+        if perDocument { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: apply) } else { apply() }
     }
 
     func refreshTitle() {
