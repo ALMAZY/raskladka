@@ -6,7 +6,7 @@
 use crate::sys::{self, Hkls};
 use crate::worker::Job;
 use raskladka_core::detector::Spellers;
-use raskladka_core::{AppMode, Ctx, Engine, Hunspell, Lang, SelectionHotkey, Settings, Speller, Yo};
+use raskladka_core::{AppLang, AppMode, Ctx, Engine, Hunspell, Lang, SelectionHotkey, Settings, Speller, Yo};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -51,6 +51,8 @@ pub struct Shared {
     /// The built-in English and Russian dictionaries, once loaded.
     pub hunspell: OnceLock<Arc<dyn Speller>>,
     pub front: Mutex<Front>,
+    /// Programs with a fixed language.
+    pub app_lang: Mutex<AppLang>,
     /// Layout we just asked for; the program may take a moment to switch.
     pub pending_switch: Mutex<Option<(Lang, Instant)>>,
     pub jobs: Sender<Job>,
@@ -123,6 +125,23 @@ impl Shared {
         let (app, blocked) = self.update_front(engine);
         let mode = if blocked { AppMode::Off } else { engine.settings.mode(app.as_deref()) };
         Ctx::new(self.current_lang(), mode, self.now())
+    }
+
+    /// `app` came to the front: sets its fixed language, or brings back the one from before.
+    pub fn apply_app_lang(&self, app: &str) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        let current = self.current_lang();
+        let to = {
+            let e = self.engine();
+            self.app_lang.lock().unwrap().front(&e.settings, app, current, sys::layout_per_window())
+        };
+        if let Some(l) = to {
+            log(&format!("{app}: language {l}"));
+            self.switch_to(l);
+            self.engine().reset();
+        }
     }
 
     pub fn switch_to(&self, l: Lang) {
@@ -236,6 +255,7 @@ pub fn run() {
         locales: Mutex::new(locales),
         hunspell: OnceLock::new(),
         front: Mutex::new(Front::default()),
+        app_lang: Mutex::new(AppLang::default()),
         pending_switch: Mutex::new(None),
         jobs: tx,
         start: Instant::now(),

@@ -65,6 +65,8 @@ pub struct Settings {
     /// Program id (exe name on Windows, WM class on Linux, lower case) -> mode.
     /// Programs not listed run in `Full`.
     pub app_modes: BTreeMap<String, AppMode>,
+    /// Program id -> the language it always starts in (see `app_lang`).
+    pub app_langs: BTreeMap<String, Lang>,
     /// Learned keys. "en:ghbdtn" / "ru:руддщ" = layout words, "fix:превет" = typo fixes,
     /// "yo:еще" = ё fixes. never = leave alone, always = always convert (layout words only).
     pub never: BTreeSet<String>,
@@ -86,6 +88,7 @@ impl Default for Settings {
             fix_sound: crate::sound::DEFAULT_FIX.into(),
             selection_hotkey: SelectionHotkey::CtrlShift,
             app_modes: BTreeMap::new(),
+            app_langs: BTreeMap::new(),
             never: BTreeSet::new(),
             always: BTreeSet::new(),
             debug: false,
@@ -122,6 +125,31 @@ impl Settings {
                 self.app_modes.insert(a, m);
             }
         }
+    }
+
+    /// The language `app` always starts in, if one is set.
+    pub fn app_lang(&self, app: Option<&str>) -> Option<Lang> {
+        self.app_langs.get(&app?.to_lowercase()).copied()
+    }
+
+    /// `None`: the program keeps whatever layout is active.
+    pub fn set_app_lang(&mut self, app: &str, lang: Option<Lang>) {
+        let a = app.to_lowercase();
+        match lang {
+            Some(l) => self.app_langs.insert(a, l),
+            None => self.app_langs.remove(&a),
+        };
+    }
+
+    /// Programs with a mode or a language of their own, for the settings UI.
+    pub fn apps(&self) -> Vec<String> {
+        self.app_modes.keys().chain(self.app_langs.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Back to the defaults for `app`.
+    pub fn remove_app(&mut self, app: &str) {
+        self.set_mode(app, None);
+        self.set_app_lang(app, None);
     }
 
     /// Older versions stored system sound names: those become the built-in defaults.

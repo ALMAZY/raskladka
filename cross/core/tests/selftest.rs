@@ -689,3 +689,59 @@ fn builtin_sounds() {
     assert_eq!((st.switch_sound.as_str(), st.fix_sound.as_str(), st.midword), ("click", "", true));
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn app_languages() {
+    use raskladka_core::AppLang;
+    let mut st = Settings::with_defaults(&["Term"], SelectionHotkey::CtrlShift);
+    st.set_app_lang("TERM", Some(Lang::En));
+    st.set_app_lang("notes", Some(Lang::Ru));
+    let (en, ru) = (Some(Lang::En), Some(Lang::Ru));
+    let mut a = AppLang::default();
+    // Into the terminal: English. Asked again for the same program: nothing, so switching
+    // by hand inside it stays.
+    assert_eq!(a.front(&st, "chat", ru, false), None);
+    assert_eq!(a.front(&st, "term", ru, false), en);
+    assert_eq!(a.front(&st, "Term", en, false), None);
+    assert_eq!(a.front(&st, "term", ru, false), None);
+    // Back to the chat without a manual switch: Russian again, once.
+    let mut a = AppLang::default();
+    a.front(&st, "term", ru, false);
+    assert_eq!(a.front(&st, "chat", en, false), ru);
+    assert_eq!(a.front(&st, "mail", ru, false), None);
+    // The user switched in the terminal: that choice stays.
+    let mut a = AppLang::default();
+    a.front(&st, "term", en, false);
+    assert_eq!(a.front(&st, "chat", ru, false), None);
+    // Through two programs with a language each, then out: the first "before".
+    let mut a = AppLang::default();
+    a.front(&st, "term", ru, false);
+    assert_eq!(a.front(&st, "notes", en, false), ru);
+    assert_eq!(a.front(&st, "term", ru, false), en);
+    assert_eq!(a.front(&st, "chat", en, false), ru);
+    // The system keeps a layout per window: nothing is brought back.
+    let mut a = AppLang::default();
+    a.front(&st, "term", ru, true);
+    assert_eq!(a.front(&st, "chat", en, true), None);
+    // An unknown layout was active: still set, nothing to bring back.
+    let mut a = AppLang::default();
+    assert_eq!(a.front(&st, "term", None, false), en);
+    assert_eq!(a.front(&st, "chat", en, false), None);
+    // A changed setting applies to the program already in front; a removed one leaves the
+    // layout as it is.
+    st.set_app_lang("chat", ru);
+    a.refresh();
+    assert_eq!(a.front(&st, "chat", en, false), ru);
+    st.set_app_lang("chat", None);
+    a.refresh();
+    assert_eq!(a.front(&st, "chat", ru, false), None);
+
+    // The list, saving, removing, and a config from before this setting.
+    assert_eq!(st.apps(), vec!["notes", "term"]);
+    let json = serde_json::to_string(&st).unwrap();
+    assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), st);
+    st.remove_app("term");
+    assert_eq!((st.app_lang(Some("term")), st.mode(Some("term"))), (None, AppMode::Full));
+    let old: Settings = serde_json::from_str(r#"{"app_modes":{"code.exe":"off"}}"#).unwrap();
+    assert!(old.app_langs.is_empty() && old.apps() == vec!["code.exe"]);
+}

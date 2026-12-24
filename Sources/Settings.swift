@@ -16,7 +16,7 @@ struct SettingsView: View {
                 .tabItem { Label("Основные", systemImage: "gearshape") }.tag(0)
             SoundsTab(store: store)
                 .tabItem { Label("Звуки", systemImage: "speaker.wave.2") }.tag(1)
-            AppsTab(store: store)
+            AppsTab(store: store, layouts: layouts)
                 .tabItem { Label("Программы", systemImage: "square.grid.2x2") }.tag(2)
             WordsTab(store: store, layouts: layouts)
                 .tabItem { Label("Слова", systemImage: "textformat.abc") }.tag(3)
@@ -100,9 +100,10 @@ struct SoundsTab: View {
 
 struct AppsTab: View {
     @ObservedObject var store: Store
+    let layouts: Layouts
 
     private var rows: [(id: String, name: String, url: URL?)] {
-        store.appModes.keys.map { id in
+        store.apps.map { id in
             let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
             let name = url.map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") } ?? id
             return (id, name, url)
@@ -111,8 +112,9 @@ struct AppsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Программы, где Raskladka работает иначе. Все остальные — «Всё».")
+            Text("Программы, где Raskladka работает иначе. Язык включается, когда вы переходите в программу: например, в терминале всегда английский.")
                 .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             List {
                 ForEach(rows, id: \.id) { row in
                     HStack {
@@ -120,15 +122,25 @@ struct AppsTab: View {
                             Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                                 .resizable().frame(width: 20, height: 20)
                         }
-                        Text(row.name)
+                        Text(row.name).lineLimit(1)
                         Spacer()
                         Picker("", selection: Binding(
                             get: { store.mode(row.id) },
                             set: { store.setMode(row.id, $0) })) {
                             ForEach(AppMode.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
-                        .labelsHidden().frame(width: 170)
-                        Button { store.setMode(row.id, nil) } label: { Image(systemName: "minus.circle") }
+                        .labelsHidden().frame(width: 160)
+                        .help("Что Raskladka делает в этой программе")
+                        Picker("", selection: Binding(
+                            get: { store.appLangs[row.id] },
+                            set: { store.appLangs[row.id] = $0 })) {
+                            ForEach(AppLang.choices(layouts, set: store.appLangs[row.id]), id: \.self) {
+                                Text($0 == nil ? "Язык: любой" : AppLang.title($0)).tag($0)
+                            }
+                        }
+                        .labelsHidden().frame(width: 130)
+                        .help("Язык, который включается при переходе в эту программу")
+                        Button { store.removeApp(row.id) } label: { Image(systemName: "minus.circle") }
                             .buttonStyle(.borderless).help("Убрать из списка")
                     }
                 }

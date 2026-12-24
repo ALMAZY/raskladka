@@ -246,6 +246,12 @@ fn focus_window() -> HWND {
     }
 }
 
+/// The Windows setting "a different input method for each app window".
+pub fn layout_per_window() -> bool {
+    let mut on = 0i32;
+    unsafe { SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, &mut on as *mut i32 as *mut _, 0) != 0 && on != 0 }
+}
+
 /// Asks the focused window to switch its input language.
 pub fn switch_layout(hkl: isize) {
     if hkl == 0 {

@@ -8,7 +8,7 @@
 //! clipboard text.
 
 use raskladka_core::Lang;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
 use zbus::blocking::{Connection, Proxy};
 
@@ -34,11 +34,13 @@ pub struct Gnome {
     pub sources: Mutex<Vec<Source>>,
     pub current: AtomicI32,
     pub app: Mutex<Option<String>>,
+    /// GNOME keeps an input source per window (Settings → Keyboard).
+    per_window: AtomicBool,
 }
 
 impl Gnome {
     pub fn new() -> Self {
-        Gnome { conn: Mutex::new(None), sources: Mutex::new(Vec::new()), current: AtomicI32::new(-1), app: Mutex::new(None) }
+        Gnome { conn: Mutex::new(None), sources: Mutex::new(Vec::new()), current: AtomicI32::new(-1), app: Mutex::new(None), per_window: AtomicBool::new(false) }
     }
 
     fn connection(&self) -> zbus::Result<Connection> {
@@ -61,10 +63,19 @@ impl Gnome {
         let sources: Vec<Source> = p.call("Sources", &())?;
         let current: i32 = p.call("Current", &())?;
         let app: String = p.call("FocusApp", &())?;
+        let per_window = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.input-sources", "per-window"])
+            .output()
+            .is_ok_and(|o| o.stdout.starts_with(b"true"));
+        self.per_window.store(per_window, Ordering::Relaxed);
         *self.sources.lock().unwrap() = sources;
         self.current.store(current, Ordering::Relaxed);
         *self.app.lock().unwrap() = (!app.is_empty()).then(|| app.to_lowercase());
         Ok(())
+    }
+
+    pub fn per_window(&self) -> bool {
+        self.per_window.load(Ordering::Relaxed)
     }
 
     pub fn current_lang(&self) -> Option<Lang> {

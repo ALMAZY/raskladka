@@ -3,6 +3,7 @@
 // the spell checker has.
 import AppKit
 import Carbon
+import Combine
 import ServiceManagement
 import SwiftUI
 
@@ -167,6 +168,35 @@ enum SelfTest {
                                          ("x", "0.1.0", false), ("1.2.3.4", "0.1.0", false)] {
             check("update: \(latest) newer than \(current)", String(Updates.isNewer(latest, than: current)), String(newer))
         }
+
+        // A fixed language per program.
+        do {
+            store.appLangs = ["term": "en", "notes": "ru"]
+            func front(_ a: inout AppLang, _ app: String, _ current: Layout?, perDocument: Bool = false) -> String? {
+                a.front(store, pair, app: app, current: current, perDocument: perDocument)?.lang
+            }
+            var a = AppLang()
+            check("app language: no setting", front(&a, "chat", ru), nil)
+            check("app language: into the terminal", front(&a, "term", ru), "en")
+            check("app language: switched by hand inside", front(&a, "term", ru), nil)
+            check("app language: hand switch stays outside", front(&a, "chat", ru), nil)
+            check("app language: already right", front(&a, "term", en), nil)
+            a = AppLang(); _ = front(&a, "term", ru)
+            check("app language: to another fixed one", front(&a, "notes", en), "ru")
+            check("app language: and back", front(&a, "term", ru), "en")
+            check("app language: the one from before", front(&a, "chat", en), "ru")
+            check("app language: only once", front(&a, "mail", en), nil)
+            a = AppLang(); _ = front(&a, "term", ru, perDocument: true)
+            check("app language: macOS keeps it per document", front(&a, "chat", en, perDocument: true), nil)
+            a = AppLang(); _ = front(&a, "chat", en)
+            store.appLangs["chat"] = "ru"; a.refresh()
+            check("app language: set for the program in front", front(&a, "chat", en), "ru")
+            store.appLangs["chat"] = nil; a.refresh()
+            check("app language: removed for the program in front", front(&a, "chat", ru), nil)
+            check("app language: saved", Store(defaults: testDefaults).appLangs["term"], "en")
+            store.removeApp("term")
+            check("app language: program removed", store.appLangs["term"], nil)
+        }
         print(failed == 0 ? "ALL PASSED" : "\(failed) FAILED")
         return failed == 0 ? 0 : 1
     }
@@ -183,6 +213,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var retryTimer: Timer?
     var lastApp: NSRunningApplication?
+    var appLang = AppLang()
+    var langSub: AnyCancellable?
     var settingsWindow: NSWindow?
     /// A newer release, once a check found one.
     var update: Updates.Release?
@@ -200,12 +232,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         lastApp = NSWorkspace.shared.frontmostApplication
         engine.frontBundle = lastApp?.bundleIdentifier
+        applyAppLang(lastApp?.bundleIdentifier)
+        langSub = store.$appLangs.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.appLang.refresh()
+            self?.applyAppLang(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let self, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             self.engine.frontBundle = app.bundleIdentifier
             self.engine.resetAll()
-            if app.bundleIdentifier != Bundle.main.bundleIdentifier { self.lastApp = app }
+            if app.bundleIdentifier != Bundle.main.bundleIdentifier {
+                self.lastApp = app
+                self.applyAppLang(app.bundleIdentifier)
+            }
             self.refreshTitle()
         }
         let dnc = DistributedNotificationCenter.default()
@@ -247,6 +287,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     var currentMode: AppMode { store.mode(lastApp?.bundleIdentifier) }
+
+    /// Sets the fixed language of the program in front, or brings back the layout from before.
+    func applyAppLang(_ front: String?) {
+        guard let front, front != Bundle.main.bundleIdentifier else { return }
+        // With a layout per document macOS sets the document's own one right after the change
+        // of program: look at the layout and set ours after that.
+        let perDocument = AppLang.perDocument
+        let apply = { [weak self] in
+            guard let self, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == front || !perDocument,
+                  let l = self.appLang.front(self.store, self.layouts, app: front, current: self.layouts.currentAny(),
+                                             perDocument: perDocument) else { return }
+            if Engine.debug { Engine.log("app language: \(l.lang)") }
+            self.layouts.select(l)
+            self.engine.resetAll()
+            self.refreshTitle()
+        }
+        if perDocument { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: apply) } else { apply() }
+    }
 
     func refreshTitle() {
         guard let button = statusItem.button else { return }
@@ -331,6 +389,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let modeItem = NSMenuItem(title: "В «\(name)»: \(store.mode(bid).title)", action: nil, keyEquivalent: "")
             modeItem.submenu = sub
             menu.addItem(modeItem)
+
+            let lang = store.appLangs[bid]
+            let langs = NSMenu()
+            for l in AppLang.choices(layouts, set: lang) {
+                let i = item(AppLang.title(l), #selector(setCurrentAppLang(_:)))
+                i.representedObject = l
+                i.state = l == lang ? .on : .off
+                langs.addItem(i)
+            }
+            let langItem = NSMenuItem(title: "Язык в «\(name)»: \(AppLang.title(lang).lowercased())", action: nil, keyEquivalent: "")
+            langItem.submenu = langs
+            menu.addItem(langItem)
         }
 
         menu.addItem(.separator())
@@ -370,6 +440,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               let m = AppMode(rawValue: raw) else { return }
         store.setMode(bid, m == .full ? nil : m)
         engine.resetAll(); refreshTitle()
+    }
+
+    @objc func setCurrentAppLang(_ sender: NSMenuItem) {
+        guard let bid = lastApp?.bundleIdentifier else { return }
+        store.appLangs[bid] = sender.representedObject as? String
     }
 
     @objc func openSettings() {
@@ -440,13 +515,14 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     let demo = UserDefaults(suiteName: "local.raskladka.snapshot")!
     demo.removePersistentDomain(forName: "local.raskladka.snapshot")
     let store = Store(defaults: demo), layouts = Layouts()
+    store.appLangs = ["com.apple.Terminal": "en"]
     store.learnNever("en:lf"); store.learnAlways("en:pf"); store.learnNever("yo:все")
     // Each tab is drawn on its own: the system tab bar does not render off-screen.
     let status = "Доступ: выдан.\nРаскладки: ABC ↔ Russian."
     let tabs: [(String, AnyView)] = [
         ("general", AnyView(GeneralTab(store: store, status: status))),
         ("sounds", AnyView(SoundsTab(store: store))),
-        ("apps", AnyView(AppsTab(store: store))),
+        ("apps", AnyView(AppsTab(store: store, layouts: layouts))),
         ("words", AnyView(WordsTab(store: store, layouts: layouts))),
     ]
     for (name, content) in tabs {

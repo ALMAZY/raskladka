@@ -87,6 +87,37 @@ impl Lang {
         std::str::from_utf8(&self.0[..n]).unwrap_or("??")
     }
 
+    /// The Russian name for the settings UI; the code for languages without one here.
+    pub fn title(&self) -> String {
+        let name = match self.code() {
+            "en" => "Английский",
+            "ru" => "Русский",
+            "de" => "Немецкий",
+            "fr" => "Французский",
+            "es" => "Испанский",
+            "it" => "Итальянский",
+            "pt" => "Португальский",
+            "pl" => "Польский",
+            "uk" => "Украинский",
+            "be" => "Белорусский",
+            "bg" => "Болгарский",
+            "sr" => "Сербский",
+            "kk" => "Казахский",
+            "lv" => "Латышский",
+            "lt" => "Литовский",
+            "et" => "Эстонский",
+            "fi" => "Финский",
+            "sv" => "Шведский",
+            "el" => "Греческий",
+            "he" => "Иврит",
+            "ka" => "Грузинский",
+            "hy" => "Армянский",
+            "tr" => "Турецкий",
+            code => return code.to_uppercase(),
+        };
+        name.to_string()
+    }
+
     fn script(self) -> Script {
         match self.code() {
             "ru" | "uk" | "be" | "bg" | "sr" | "mk" | "kk" | "ky" | "tg" | "mn" | "tt" | "ba" | "cv" | "ce" | "os" => {

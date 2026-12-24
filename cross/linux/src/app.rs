@@ -8,7 +8,7 @@
 use crate::gnome::Gnome;
 use crate::input::{self, Ev, Out};
 use raskladka_core::detector::convert_text;
-use raskladka_core::{keys, Action, AppMode, Ctx, Engine, Hunspell, KeyPress, Lang, Mods, SelectionHotkey, Settings, Sound, Speller, Yo};
+use raskladka_core::{keys, Action, AppLang, AppMode, Ctx, Engine, Hunspell, KeyPress, Lang, Mods, SelectionHotkey, Settings, Sound, Speller, Yo};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,8 @@ pub const DEFAULT_OFF: &[&str] = &[
 pub struct Shared {
     pub engine: Mutex<Engine>,
     pub gnome: Gnome,
+    /// Programs with a fixed language.
+    pub app_lang: Mutex<AppLang>,
     pub open_devices: Mutex<HashSet<PathBuf>>,
     pub config: PathBuf,
     pub start: Instant,
@@ -101,6 +103,7 @@ impl Shared {
         let mut e = self.engine();
         e.settings = s;
         e.reset();
+        self.app_lang.lock().unwrap().refresh();
         log("config reloaded");
     }
 
@@ -108,6 +111,22 @@ impl Shared {
         let app = self.gnome.app.lock().unwrap().clone();
         let mode = self.engine.lock().map(|e| e.settings.mode(app.as_deref())).unwrap_or(AppMode::Full);
         Ctx::new(self.gnome.current_lang(), mode, self.start.elapsed().as_secs_f64())
+    }
+
+    /// The program in front may have changed: sets its fixed language, or brings back the
+    /// one from before.
+    pub fn apply_app_lang(&self) {
+        let Some(app) = self.gnome.app.lock().unwrap().clone() else { return };
+        let current = self.gnome.current_lang();
+        let to = {
+            let e = self.engine();
+            self.app_lang.lock().unwrap().front(&e.settings, &app, current, self.gnome.per_window())
+        };
+        if let Some(l) = to.filter(|l| current != Some(*l)) {
+            log(&format!("{app}: language {l}"));
+            self.gnome.activate(l);
+            self.engine().reset();
+        }
     }
 
     /// Layouts are built in; they are "there" when GNOME has both sources.
@@ -364,10 +383,12 @@ fn gnome_thread() {
                     log("GNOME extension connected");
                 }
                 s.sync_layouts();
+                s.apply_app_lang();
                 crate::tray::refresh();
                 let _ = s.gnome.listen(|focus| {
                     if focus {
                         shared().engine().reset();
+                        shared().apply_app_lang();
                     }
                     shared().sync_layouts();
                     crate::tray::refresh();
@@ -399,6 +420,7 @@ pub fn run() {
     let _ = SHARED.set(Shared {
         engine: Mutex::new(engine),
         gnome: Gnome::new(),
+        app_lang: Mutex::new(AppLang::default()),
         open_devices: Mutex::new(HashSet::new()),
         config,
         start: Instant::now(),
