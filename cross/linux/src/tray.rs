@@ -172,6 +172,28 @@ impl ksni::Tray for Tray {
                 }
                 .into(),
             );
+            let lang = st.app_lang(Some(&app));
+            let title = |l: Option<Lang>| l.map_or("Не менять".to_string(), |l| l.title());
+            let choices = [None, Some(Lang::En), Some(Lang::Ru)];
+            let app3 = app.clone();
+            items.push(
+                SubMenu {
+                    label: format!("Язык в «{app}»: {}", title(lang).to_lowercase()),
+                    submenu: vec![RadioGroup {
+                        selected: choices.iter().position(|l| *l == lang).unwrap_or(0),
+                        select: Box::new(move |t, i| {
+                            toggle(t, |s| s.set_app_lang(&app3, choices[i]));
+                            shared().app_lang.lock().unwrap().refresh();
+                            // Not here: ksni holds the tray during the callback.
+                            std::thread::spawn(|| shared().apply_app_lang());
+                        }),
+                        options: choices.iter().map(|l| RadioItem { label: title(*l), ..Default::default() }).collect(),
+                    }
+                    .into()],
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
         items.push(MenuItem::Separator);
         items.push(StandardItem { label: "⇧⇧  отменить / перевести последнее слово".into(), enabled: false, ..Default::default() }.into());

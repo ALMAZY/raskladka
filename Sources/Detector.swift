@@ -38,6 +38,8 @@ final class Store: ObservableObject {
     @Published var fixSound: String { didSet { d.set(fixSound, forKey: "fixSound") } }
     /// bundle id -> AppMode raw value. Apps not listed run in .full.
     @Published var appModes: [String: String] { didSet { d.set(appModes, forKey: "appModes") } }
+    /// bundle id -> language code the program always starts in (see AppLang).
+    @Published var appLangs: [String: String] { didSet { d.set(appLangs, forKey: "appLangs") } }
     /// Once a day ask GitHub whether a newer version is out.
     @Published var checkUpdates: Bool { didSet { d.set(checkUpdates, forKey: "checkUpdates") } }
     /// Learned keys. "en:ghbdtn" / "ru:руддщ" = layout words, "fix:превет" = typo fixes,
@@ -57,6 +59,7 @@ final class Store: ObservableObject {
         checkUpdates = d.object(forKey: "checkUpdates") as? Bool ?? true
         never = Set(d.stringArray(forKey: "never") ?? [])
         always = Set(d.stringArray(forKey: "always") ?? [])
+        appLangs = d.dictionary(forKey: "appLangs") as? [String: String] ?? [:]
         if let m = d.dictionary(forKey: "appModes") as? [String: String] {
             appModes = m
         } else {
@@ -74,6 +77,14 @@ final class Store: ObservableObject {
 
     func setMode(_ bundle: String, _ mode: AppMode?) {
         appModes[bundle] = mode?.rawValue
+    }
+
+    /// Programs with a mode or a language of their own.
+    var apps: Set<String> { Set(appModes.keys).union(appLangs.keys) }
+
+    func removeApp(_ bundle: String) {
+        appModes[bundle] = nil
+        appLangs[bundle] = nil
     }
 
     func learnNever(_ key: String) { always.remove(key); never.insert(key) }

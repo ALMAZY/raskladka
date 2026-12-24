@@ -5,14 +5,16 @@ use crate::app::shared;
 use crate::sys::{self, wide};
 use raskladka_core::icon::{render, IconState};
 use raskladka_core::settings::{add_word, remove_word, word_entries, WordEntry, WordKind};
-use raskladka_core::{AppMode, Lang, SelectionHotkey};
+use raskladka_core::{AppMode, Lang, Layouts, SelectionHotkey};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::*;
@@ -34,6 +36,7 @@ const CMD_UPDATE: usize = 23;
 const CMD_UPDATE_PAGE: usize = 24;
 const CMD_CHECK: usize = 25;
 const CMD_MIDWORD: usize = 26;
+const CMD_APP_LANG: usize = 100; // 100 = none, then + 1 + index in the layouts
 
 // Settings window controls.
 const ID_STATUS: i32 = 100;
@@ -52,6 +55,7 @@ const ID_APP_MODE: i32 = 202;
 const ID_APP_SAVE: i32 = 203;
 const ID_APP_REMOVE: i32 = 204;
 const ID_APP_LAST: i32 = 205;
+const ID_APP_LANG: i32 = 206;
 const ID_WORDS: i32 = 300;
 const ID_WORD_EDIT: i32 = 301;
 const ID_WORD_KIND: i32 = 302;
@@ -69,6 +73,9 @@ thread_local! {
     static LAYOUT_LIST: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static APP_KEYS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The window in front and since when.
+    static FRONT_SINCE: Cell<Option<(isize, Instant)>> = const { Cell::new(None) };
+    static APP_LANGS: RefCell<Vec<Option<Lang>>> = const { RefCell::new(Vec::new()) };
     static WORD_ROWS: RefCell<Vec<WordEntry>> = const { RefCell::new(Vec::new()) };
     static FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
 }
@@ -235,7 +242,10 @@ fn show_menu(hwnd: HWND) {
         (st.enabled, st.midword, st.typos, st.yo, st.selection_hotkey, e.layouts.is_some())
     };
     let app = LAST_APP.with(|a| a.borrow().clone());
-    let mode = s.engine().settings.mode(app.as_deref());
+    let (mode, app_lang) = {
+        let e = s.engine();
+        (e.settings.mode(app.as_deref()), e.settings.app_lang(app.as_deref()))
+    };
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
     unsafe {
         let m = CreatePopupMenu();
@@ -264,6 +274,11 @@ fn show_menu(hwnd: HWND) {
                 append(sub, MF_STRING | check(*md == mode), CMD_MODE + i, md.title());
             }
             append(m, MF_POPUP, sub as usize, &format!("В «{app}»: {}", mode.title()));
+            let langs = CreatePopupMenu();
+            for (i, l) in app_lang_choices(app_lang).iter().enumerate() {
+                append(langs, MF_STRING | check(*l == app_lang), CMD_APP_LANG + i, &app_lang_title(*l));
+            }
+            append(m, MF_POPUP, langs as usize, &format!("Язык в «{app}»: {}", app_lang_title(app_lang).to_lowercase()));
         }
         append(m, MF_SEPARATOR, 0, "");
         append(m, MF_GRAYED, 0, "⇧⇧  отменить / перевести последнее слово");
@@ -313,6 +328,19 @@ fn on_menu(cmd: usize, app: Option<&str>) {
                 s.save();
             }
         }
+        c if (CMD_APP_LANG..CMD_APP_LANG + 100).contains(&c) => {
+            if let Some(app) = app {
+                {
+                    let mut e = s.engine();
+                    let old = e.settings.app_lang(Some(app));
+                    let Some(l) = app_lang_choices_of(e.layouts.as_ref(), old).get(c - CMD_APP_LANG).copied() else { return };
+                    e.settings.set_app_lang(app, l);
+                }
+                s.app_lang.lock().unwrap().refresh();
+                s.save();
+                refresh_settings();
+            }
+        }
         CMD_SETTINGS => open_settings(),
         CMD_UPDATE => crate::update::start_install(),
         CMD_UPDATE_PAGE => crate::update::open_page(),
@@ -350,10 +378,57 @@ fn on_timer() {
     let (hwnd, _, pid) = sys::foreground();
     if hwnd != 0 && hwnd != MAIN.get() as isize && hwnd != SETTINGS.get() as isize && pid != std::process::id() {
         if let Some(app) = sys::exe_name(pid) {
+            if settled(hwnd) {
+                s.apply_app_lang(&app);
+            }
             LAST_APP.with(|a| *a.borrow_mut() = Some(app));
         }
     }
     update_tray(false);
+}
+
+/// True once `hwnd` has been in front for a moment. Right after the change its thread may
+/// still report the layout it had the last time; a second look is scheduled.
+fn settled(hwnd: isize) -> bool {
+    let (seen, since) = FRONT_SINCE.get().unwrap_or((0, Instant::now()));
+    if seen != hwnd {
+        FRONT_SINCE.set(Some((hwnd, Instant::now())));
+        unsafe { SetTimer(MAIN.get(), 2, 120, None) };
+        return false;
+    }
+    since.elapsed() >= Duration::from_millis(100)
+}
+
+/// Another window came to the front: no need to wait for the timer.
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    on_timer();
+}
+
+/// The languages a program can start in: "do not change", then the installed ones, then
+/// the one already set if its layout is gone.
+fn app_lang_choices_of(layouts: Option<&Layouts>, set: Option<Lang>) -> Vec<Option<Lang>> {
+    let mut v = vec![None];
+    v.extend(layouts.into_iter().flat_map(|l| l.langs()).map(Some));
+    if !v.contains(&set) {
+        v.push(set);
+    }
+    v
+}
+
+fn app_lang_choices(set: Option<Lang>) -> Vec<Option<Lang>> {
+    app_lang_choices_of(shared().engine().layouts.as_ref(), set)
+}
+
+fn app_lang_title(l: Option<Lang>) -> String {
+    l.map_or("Не менять".to_string(), |l| l.title())
+}
+
+/// Fills the language box for a program and selects its language.
+fn fill_app_lang(set: Option<Lang>) {
+    let list = app_lang_choices(set);
+    let titles: Vec<String> = list.iter().map(|l| app_lang_title(*l)).collect();
+    combo_fill(ID_APP_LANG, &titles.iter().map(String::as_str).collect::<Vec<_>>(), list.iter().position(|l| *l == set).unwrap_or(0));
+    APP_LANGS.with(|a| *a.borrow_mut() = list);
 }
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -378,6 +453,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             0
         }
         WM_TIMER => {
+            if wparam == 2 {
+                KillTimer(hwnd, 2);
+            }
             on_timer();
             0
         }
@@ -538,8 +616,12 @@ fn refresh_settings() {
         SendMessageW(item(ID_SND_SWITCH), CB_SETCURSEL, sound_index(&st.switch_sound), 0);
         SendMessageW(item(ID_SND_FIX), CB_SETCURSEL, sound_index(&st.fix_sound), 0);
     }
-    let keys: Vec<String> = st.app_modes.keys().cloned().collect();
-    list_fill(ID_APPS, &keys.iter().map(|k| format!("{k}  —  {}", st.app_modes[k].title())).collect::<Vec<_>>());
+    let keys = st.apps();
+    let row = |k: &String| {
+        let lang = st.app_lang(Some(k)).map_or(String::new(), |l| format!(", язык: {}", l.title().to_lowercase()));
+        format!("{k}  —  {}{lang}", st.mode(Some(k)).title())
+    };
+    list_fill(ID_APPS, &keys.iter().map(row).collect::<Vec<_>>());
     APP_KEYS.with(|a| *a.borrow_mut() = keys);
     let rows = layouts.map(|l| word_entries(&st, &l)).unwrap_or_default();
     list_fill(ID_WORDS, &rows.iter().map(|r| format!("{}  —  {}", r.word, r.detail)).collect::<Vec<_>>());
@@ -593,9 +675,11 @@ fn build_settings(hwnd: HWND) {
     // Right column: programs.
     ctl(hwnd, "BUTTON", "Программы", BS_GROUPBOX_, 0, -1, 412, 10, 392, 240);
     ctl(hwnd, "STATIC", "Где Raskladka работает иначе. Все остальные — «Всё».", st, 0, -1, 424, 30, 370, 20);
-    ctl(hwnd, "LISTBOX", "", LIST, 0, ID_APPS, 424, 52, 368, 110);
-    ctl(hwnd, "EDIT", "", EDIT, WS_EX_CLIENTEDGE, ID_APP_EDIT, 424, 170, 150, 24);
-    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_APP_MODE, 580, 170, 212, 200);
+    ctl(hwnd, "LISTBOX", "", LIST, 0, ID_APPS, 424, 52, 368, 80);
+    ctl(hwnd, "EDIT", "", EDIT, WS_EX_CLIENTEDGE, ID_APP_EDIT, 424, 138, 150, 24);
+    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_APP_MODE, 580, 138, 212, 200);
+    ctl(hwnd, "STATIC", "Язык при входе:", st, 0, -1, 424, 176, 150, 20);
+    ctl(hwnd, "COMBOBOX", "", COMBO, 0, ID_APP_LANG, 580, 172, 212, 200);
     ctl(hwnd, "BUTTON", "Сохранить", BUTTON, 0, ID_APP_SAVE, 424, 206, 100, 28);
     ctl(hwnd, "BUTTON", "Удалить", BUTTON, 0, ID_APP_REMOVE, 530, 206, 100, 28);
     ctl(hwnd, "BUTTON", "Последняя программа", BUTTON, 0, ID_APP_LAST, 636, 206, 156, 28);
@@ -615,6 +699,7 @@ fn build_settings(hwnd: HWND) {
     combo_fill(ID_SND_SWITCH, &sounds, 0);
     combo_fill(ID_SND_FIX, &sounds, 0);
     combo_fill(ID_APP_MODE, &AppMode::ALL.map(|m| m.title()), 2);
+    fill_app_lang(None);
     combo_fill(ID_WORD_KIND, &WordKind::ALL.map(|k| k.title()), 0);
 }
 
@@ -651,7 +736,11 @@ fn on_settings_command(id: i32, code: u32) {
             if let Some(i) = list_sel(ID_APPS) {
                 let key = APP_KEYS.with(|a| a.borrow().get(i).cloned());
                 if let Some(k) = key {
-                    let mode = s.engine().settings.mode(Some(&k));
+                    let (mode, lang) = {
+                        let e = s.engine();
+                        (e.settings.mode(Some(&k)), e.settings.app_lang(Some(&k)))
+                    };
+                    fill_app_lang(lang);
                     set_text(ID_APP_EDIT, &k);
                     unsafe { SendMessageW(item(ID_APP_MODE), CB_SETCURSEL, AppMode::ALL.iter().position(|m| *m == mode).unwrap_or(2), 0) };
                 }
@@ -664,17 +753,27 @@ fn on_settings_command(id: i32, code: u32) {
                 return;
             }
             let mode = AppMode::ALL[combo_sel(ID_APP_MODE).min(2)];
-            s.engine().settings.set_mode(&name, Some(mode));
+            let lang = APP_LANGS.with(|a| a.borrow().get(combo_sel(ID_APP_LANG)).copied().flatten());
+            {
+                let mut e = s.engine();
+                e.settings.set_mode(&name, Some(mode));
+                e.settings.set_app_lang(&name, lang);
+            }
+            s.app_lang.lock().unwrap().refresh();
+            fill_app_lang(None);
             set_text(ID_APP_EDIT, "");
         }
         (ID_APP_REMOVE, BN_CLICKED) => {
             let key = list_sel(ID_APPS).and_then(|i| APP_KEYS.with(|a| a.borrow().get(i).cloned()));
             let Some(k) = key else { return };
-            s.engine().settings.set_mode(&k, None);
+            s.engine().settings.remove_app(&k);
+            s.app_lang.lock().unwrap().refresh();
         }
         (ID_APP_LAST, BN_CLICKED) => {
             let app = LAST_APP.with(|a| a.borrow().clone()).unwrap_or_default();
             set_text(ID_APP_EDIT, &app);
+            let lang = s.engine().settings.app_lang(Some(&app));
+            fill_app_lang(lang);
             changed = false;
         }
         (ID_WORD_ADD, BN_CLICKED) | (1, _) if id != 1 || unsafe { GetFocus() } == item(ID_WORD_EDIT) => {
@@ -824,6 +923,7 @@ pub fn run(first_run: bool) {
         LAYOUT_LIST.with(|l| *l.borrow_mut() = sys::layout_list());
         update_tray(true);
         SetTimer(main, 1, 500, None);
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(), Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         if first_run {
             // The tray icon may be hidden in the overflow area: show the settings once.
             open_settings();
